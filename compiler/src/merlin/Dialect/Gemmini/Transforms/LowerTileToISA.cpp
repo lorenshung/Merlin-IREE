@@ -39,6 +39,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -52,6 +53,121 @@ namespace mlir::iree_compiler::Gemmini {
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h.inc"
 
 namespace {
+
+// True when `quant` is fptosi(min(max(roundeven(sitofp(source)) + 0, -128), 127))
+// on an i8 source. Every i8 value is an exact f32 integer inside the clamp, so
+// the chain returns its input.
+static bool isIdentityRequant(arith::FPToSIOp quant, Value source) {
+	auto isConstant = [](Value value, double expected) {
+		FloatAttr attr;
+		return matchPattern(value, m_Constant(&attr)) &&
+			attr.getValueAsDouble() == expected;
+	};
+	auto minF = quant.getIn().getDefiningOp<arith::MinimumFOp>();
+	if (!minF || !isConstant(minF.getRhs(), 127.0))
+		return false;
+	auto maxF = minF.getLhs().getDefiningOp<arith::MaximumFOp>();
+	if (!maxF || !isConstant(maxF.getRhs(), -128.0))
+		return false;
+	auto add = maxF.getLhs().getDefiningOp<arith::AddFOp>();
+	if (!add || !isConstant(add.getRhs(), 0.0))
+		return false;
+	auto round = add.getLhs().getDefiningOp<math::RoundEvenOp>();
+	if (!round)
+		return false;
+	auto cast = round.getOperand().getDefiningOp<arith::SIToFPOp>();
+	return cast && cast.getIn() == source && source.getType().isInteger(8) &&
+		quant.getType().isInteger(8);
+}
+
+// Returns x when `value` is x > 0 ? x : 0, and null otherwise.
+static Value matchReluSource(Value value) {
+	auto select = value.getDefiningOp<arith::SelectOp>();
+	auto compare = select ? select.getCondition().getDefiningOp<arith::CmpIOp>()
+						  : nullptr;
+	if (!compare || compare.getPredicate() != arith::CmpIPredicate::sgt ||
+		compare.getLhs() != select.getTrueValue() ||
+		!matchPattern(compare.getRhs(), m_Zero()) ||
+		!matchPattern(select.getFalseValue(), m_Zero()))
+		return nullptr;
+	return select.getTrueValue();
+}
+
+struct FoldIdentityRequant final : OpRewritePattern<arith::FPToSIOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		arith::FPToSIOp op, PatternRewriter &rewriter) const override {
+		auto minF = op.getIn().getDefiningOp<arith::MinimumFOp>();
+		auto maxF = minF ? minF.getLhs().getDefiningOp<arith::MaximumFOp>()
+						 : nullptr;
+		auto add = maxF ? maxF.getLhs().getDefiningOp<arith::AddFOp>() : nullptr;
+		auto round =
+			add ? add.getLhs().getDefiningOp<math::RoundEvenOp>() : nullptr;
+		auto cast =
+			round ? round.getOperand().getDefiningOp<arith::SIToFPOp>() : nullptr;
+		if (!cast || !isIdentityRequant(op, cast.getIn()))
+			return failure();
+		rewriter.replaceOp(op, cast.getIn());
+		return success();
+	}
+};
+
+// Returns the fill that zeroes `out` for `matmul`, if nothing between the two can
+// touch memory. Loading those zeros as D costs a full-width mvin per output.
+static linalg::FillOp findZeroInitializer(linalg::MatmulOp matmul, Value out) {
+	for (Operation *prev = matmul->getPrevNode(); prev;
+		prev = prev->getPrevNode()) {
+		if (auto fill = dyn_cast<linalg::FillOp>(prev)) {
+			if (fill.getOutputs()[0] != out ||
+				!matchPattern(fill.getInputs()[0], m_Zero()))
+				return nullptr;
+			return fill;
+		}
+		if (!isMemoryEffectFree(prev))
+			return nullptr;
+	}
+	return nullptr;
+}
+
+static std::optional<int64_t> getBindingOrdinal(Value value, bool &readOnly) {
+	while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
+		value = view.getViewSource();
+	auto binding = value.getDefiningOp<
+		mlir::iree_compiler::IREE::HAL::InterfaceBindingSubspanOp>();
+	if (!binding)
+		return std::nullopt;
+	readOnly = bitEnumContainsAll(
+		binding.getLayout().getBinding(binding.getBinding()).getFlags(),
+		mlir::iree_compiler::IREE::HAL::DescriptorFlags::ReadOnly);
+	return binding.getBinding().getZExtValue();
+}
+
+// The buffer that receives the matmul's folded i8 store when a software epilogue
+// still has to run. The epilogue's own result buffer works, with no temporary,
+// when it is an i8 buffer of the same shape that no other epilogue input can alias.
+static Value getInPlaceEpilogueBuffer(
+	linalg::GenericOp epilogue, Value acc, MemRefType accType) {
+	Value out = epilogue.getDpsInits()[0];
+	auto outType = dyn_cast<MemRefType>(out.getType());
+	if (!outType || !outType.getElementType().isSignlessInteger(8) ||
+		outType.getShape() != accType.getShape() ||
+		!epilogue.getIndexingMapsArray().back().isIdentity())
+		return nullptr;
+	bool outReadOnly = false;
+	auto outBinding = getBindingOrdinal(out, outReadOnly);
+	if (!outBinding || outReadOnly)
+		return nullptr;
+	for (Value input : epilogue.getDpsInputs()) {
+		if (input == acc)
+			continue;
+		bool inputReadOnly = false;
+		auto inputBinding = getBindingOrdinal(input, inputReadOnly);
+		if (!inputBinding || !inputReadOnly || *inputBinding == *outBinding)
+			return nullptr;
+	}
+	return out;
+}
 
 // Returns true when a matmul's output/initializer is supplied by its caller or
 // by a HAL binding. Such buffers contain live accumulator data (most notably a
@@ -347,7 +463,10 @@ static bool matchRescaleBody(
 	if (!term || term.getNumOperands() != 1)
 		return false;
 
-	auto fptosi = term->getOperand(0).getDefiningOp<arith::FPToSIOp>();
+	Value result = term->getOperand(0);
+	Value outerReluSource = matchReluSource(result);
+	auto fptosi = (outerReluSource ? outerReluSource : result)
+					  .getDefiningOp<arith::FPToSIOp>();
 	if (!fptosi)
 		return false;
 
@@ -452,6 +571,7 @@ static bool matchRescaleBody(
 	if (!std::isfinite(net) || net <= 0.0)
 		return false;
 	netScale = static_cast<float>(net);
+	relu |= static_cast<bool>(outerReluSource);
 	return true;
 }
 
@@ -1283,6 +1403,22 @@ static LogicalResult makeFoldOperandsAvailable(
   return success();
 }
 
+// Passes `bias` as Gemmini's D operand. A rank-1 bias becomes a one-row view that
+// the hardware replays across every output row.
+static Value getBiasOperand(Value bias, bool &repeatingBias, Location loc,
+	PatternRewriter &rewriter) {
+	auto type = cast<MemRefType>(bias.getType());
+	repeatingBias = type.getRank() == 1;
+	if (!repeatingBias)
+		return bias;
+	SmallVector<ReassociationIndices> reassociation = {{0, 1}};
+	SmallVector<int64_t> shape{1, type.getDimSize(0)};
+	auto expanded =
+		memref::ExpandShapeOp::computeExpandedType(type, shape, reassociation);
+	return rewriter.create<memref::ExpandShapeOp>(
+		loc, *expanded, bias, reassociation);
+}
+
 struct LowerBufferizedLinalgMatmulToTileMatmul final
 	: OpRewritePattern<linalg::MatmulOp> {
 	LowerBufferizedLinalgMatmulToTileMatmul(
@@ -1437,7 +1573,9 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 		// gap that made dronet's matmul_3136x32x27 take 16.3M cycles vs the
 		// canonical chipyard equivalent's 28K.
 		Value cArray = out;
-		bool hasExternalInitializer = hasExternalStorageProvenance(out);
+		linalg::FillOp zeroInitializer = findZeroInitializer(op, out);
+		bool hasExternalInitializer =
+			!zeroInitializer && hasExternalStorageProvenance(out);
 		Value dArray = hasExternalInitializer ? out : emptyD;
 		llvm::APFloat accScale(identity);
 		bool fullCFinal = fullC;
@@ -1462,23 +1600,8 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 			if (fold->relu)
 				actAttr = 1; // RELU
 			if (fold->biasAddOp) {
-				if (fold->biasIsBroadcast) {
-					// Bias is rank-1 N-element; reshape it to a 1×N row
-					// view and let Gemmini's repeatingBias=true replay it
-					// across all M output rows (stride-0 MVIN-D).
-					auto bTy = cast<MemRefType>(fold->biasMemRef.getType());
-					assert(bTy.getRank() == 1);
-					auto reshaped = MemRefType::get(
-						{1, bTy.getShape()[0]}, bTy.getElementType());
-					SmallVector<ReassociationIndices> reassoc = {{0, 1}};
-					dArray = rewriter.create<memref::ExpandShapeOp>(
-						loc, reshaped, fold->biasMemRef, reassoc);
-					repeatingBias = true;
-				} else {
-					// Full MxN bias — forward as-is with strideD = N elems.
-					dArray = fold->biasMemRef;
-					repeatingBias = false;
-				}
+				dArray =
+					getBiasOperand(fold->biasMemRef, repeatingBias, loc, rewriter);
 			}
 		} else if (f32BiasFold.has_value()) {
 			// The classifier bias reached this dispatch as f32 because that is
@@ -1538,14 +1661,19 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 				auto destTy = cast<MemRefType>(out.getType());
 				auto i8MemTy = MemRefType::get(
 					destTy.getShape(), rewriter.getIntegerType(8));
-				Value i8Alloca =
-					rewriter.create<memref::AllocaOp>(loc, i8MemTy);
-				cArray = i8Alloca;
+				Value inPlace = getInPlaceEpilogueBuffer(chainedFold->rescaleOp,
+					chainedFold->rescaleOp.getDpsInputs()[0], destTy);
+				if (inPlace && failed(makeFoldOperandsAvailable(
+								   ValueRange{inPlace}, op, rewriter)))
+					inPlace = nullptr;
+				cArray = inPlace
+					? inPlace
+					: rewriter.create<memref::AllocaOp>(loc, i8MemTy).getResult();
 				accScale = llvm::APFloat(chainedFold->accScale);
 				fullCFinal = false;
 				if (chainedFold->biasAddOp) {
-					dArray = chainedFold->biasMemRef;
-					repeatingBias = false;
+					dArray = getBiasOperand(
+						chainedFold->biasMemRef, repeatingBias, loc, rewriter);
 				}
 			} else {
 				// HEAD-RESCALE SPLIT (2026-05-26): yolov8n's matmul+SiLU
@@ -1564,14 +1692,22 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 					auto destTy = cast<MemRefType>(out.getType());
 					auto i8MemTy = MemRefType::get(
 						destTy.getShape(), rewriter.getIntegerType(8));
-					Value i8Alloca =
-						rewriter.create<memref::AllocaOp>(loc, i8MemTy);
-					cArray = i8Alloca;
+					Value inPlace = getInPlaceEpilogueBuffer(headSplit->chainedOp,
+						headSplit->chainedOp
+							.getDpsInputs()[headSplit->sourceInputIndex],
+						destTy);
+					if (inPlace && failed(makeFoldOperandsAvailable(
+									   ValueRange{inPlace}, op, rewriter)))
+						inPlace = nullptr;
+					cArray = inPlace
+						? inPlace
+						: rewriter.create<memref::AllocaOp>(loc, i8MemTy)
+							  .getResult();
 					accScale = llvm::APFloat(headSplit->accScale);
 					fullCFinal = false;
 					if (headSplit->biasAddOp) {
-						dArray = headSplit->biasMemRef;
-						repeatingBias = false;
+						dArray = getBiasOperand(
+							headSplit->biasMemRef, repeatingBias, loc, rewriter);
 					}
 				}
 			}
@@ -1591,6 +1727,8 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 			/*lowD=*/false,
 			/*weightA=*/0,
 			/*dataflow=*/static_cast<int64_t>(dataflow));
+		if (zeroInitializer)
+			rewriter.eraseOp(zeroInitializer);
 		if (fold.has_value()) {
 			rewriter.eraseOp(fold->rescaleOp);
 			if (fold->preRescaleOp)
@@ -1842,6 +1980,8 @@ struct LowerBufferizedLinalgConvToTileConv final
 			if (rhs != offset && lhs != offset)
 				return std::nullopt;
 			AffineExpr scaled = (rhs == offset) ? lhs : rhs;
+			if (scaled == base)
+				return 1;
 			// scaled == S * base
 			auto mul = dyn_cast<AffineBinaryOpExpr>(scaled);
 			if (!mul || mul.getKind() != AffineExprKind::Mul)
@@ -1968,19 +2108,13 @@ struct LowerBufferizedLinalgConvToTileConv final
 		auto tyield = dyn_cast<linalg::YieldOp>(tbody.getTerminator());
 		if (!tyield)
 			return failure();
-		// Opt#E coverage gate: ONLY accept the 9-op (no-ReLU) rescale chain.
-		// The 17-op (with-ReLU) chain runs a SECOND rescale after the ReLU
-		// (clamp → cmpi sgt 0 → select → sitofp → roundeven → addf → max →
-		// min → fptosi). libgemmini's tile_conv applies activation AFTER its
-		// single output scale, not BEFORE a second rescale — so emitting
-		// `act = RELU` here drops the second-rescale step and silently
-		// produces wrong output (hash drift confirmed on dronet 2026-05-26
-		// FireSim run). Leave those convs on the img2col→matmul path until
-		// we can correctly fuse the second rescale into the matmul output.
-		bool tailRelu = false;
-		if (tops.size() != 9) {
+		// Shape (B) requantizes a second time after the ReLU, but with no scale:
+		// it rounds and clamps an integer already in [0, 127], so it is the
+		// identity and the store's ReLU expresses the whole tail exactly. The
+		// ReLU may also come without that second requantization.
+		if (tops.size() != 9 && tops.size() != 11 && tops.size() != 17)
 			return failure();
-		}
+		bool tailRelu = tops.size() != 9;
 		auto addi = dyn_cast<arith::AddIOp>(tops[0]);
 		auto sf2 = dyn_cast<arith::SIToFPOp>(tops[1]);
 		auto mf = dyn_cast<arith::MulFOp>(tops[2]);
@@ -2018,36 +2152,13 @@ struct LowerBufferizedLinalgConvToTileConv final
 			if (tyield.getOperand(0) != fp.getResult())
 				return failure();
 		} else {
-			// Walk the ReLU + second-rescale tail (ops 9-16).
-			auto cmpi = dyn_cast<arith::CmpIOp>(tops[9]);
-			auto sel = dyn_cast<arith::SelectOp>(tops[10]);
-			auto sfR = dyn_cast<arith::SIToFPOp>(tops[11]);
-			auto rdR = dyn_cast<math::RoundEvenOp>(tops[12]);
-			auto afR = dyn_cast<arith::AddFOp>(tops[13]);
-			auto mxR = dyn_cast<arith::MaximumFOp>(tops[14]);
-			auto mnR = dyn_cast<arith::MinimumFOp>(tops[15]);
-			auto fpR = dyn_cast<arith::FPToSIOp>(tops[16]);
-			if (!cmpi || !sel || !sfR || !rdR || !afR || !mxR || !mnR || !fpR)
-				return failure();
-			if (cmpi.getPredicate() != arith::CmpIPredicate::sgt)
-				return failure();
-			if (cmpi.getLhs() != fp.getResult())
-				return failure();
-			if (sel.getTrueValue() != fp.getResult())
-				return failure();
-			if (sfR.getIn() != sel.getResult())
-				return failure();
-			if (rdR.getOperand() != sfR.getResult())
-				return failure();
-			if (afR.getLhs() != rdR.getResult())
-				return failure();
-			if (mxR.getLhs() != afR.getResult())
-				return failure();
-			if (mnR.getLhs() != mxR.getResult())
-				return failure();
-			if (fpR.getIn() != mnR.getResult())
-				return failure();
-			if (tyield.getOperand(0) != fpR.getResult())
+			Value relu = tyield.getOperand(0);
+			if (auto requant = relu.getDefiningOp<arith::FPToSIOp>()) {
+				relu = tops[10]->getResult(0);
+				if (!isIdentityRequant(requant, relu))
+					return failure();
+			}
+			if (matchReluSource(relu) != fp.getResult())
 				return failure();
 		}
 
@@ -2077,6 +2188,12 @@ struct LowerBufferizedLinalgConvToTileConv final
 		// only handle identity output; if transposed, emit tile_conv into a
 		// fresh HWC alloca and rewrite the tail to a pure i8 transpose.
 		bool tailIsTranspose = !tailMaps[2].isIdentity();
+
+		// The tail's output view may be created after the convolution.
+		if (failed(makeFoldOperandsAvailable(
+				ValueRange{tail.getDpsInits()[0], tail.getDpsInputs()[biasIdx]},
+				op, rewriter)))
+			return failure();
 
 		Location loc = op.getLoc();
 		// GemminiTileConvLowering expects rank-4 NHWC input/output (see
@@ -2427,6 +2544,11 @@ struct GemminiLowerTileToISAPass final
 		if (failed(applyPatternsGreedily(func, std::move(patterns)))) {
 			signalPassFailure();
 		}
+		// After the folds above, which match the unsimplified ReLU tail.
+		RewritePatternSet epiloguePatterns(&getContext());
+		epiloguePatterns.add<FoldIdentityRequant>(&getContext());
+		if (failed(applyPatternsGreedily(func, std::move(epiloguePatterns))))
+			return signalPassFailure();
 
 		// If the function now contains any TileMatMul/TileConv op, ensure a
 		// final flush is emitted so the LegalizeForLLVMExport's per-op fence

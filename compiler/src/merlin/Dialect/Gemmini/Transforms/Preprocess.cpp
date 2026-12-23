@@ -222,6 +222,19 @@ static bool isMaximumFPoolBody(linalg::GenericOp op) {
 	return count == 1;
 }
 
+// Steps `value` past a single-use pad with -inf, the identity of maximumf.
+static tensor::PadOp lookThroughPad(Value &value) {
+	auto pad = value.getDefiningOp<tensor::PadOp>();
+	if (!pad || !pad.getResult().hasOneUse() || !pad.getType().hasStaticShape())
+		return nullptr;
+	Value padding = pad.getConstantPaddingValue();
+	auto constant = padding ? getScalarFloatConstant(padding) : std::nullopt;
+	if (!constant || !std::isinf(*constant) || *constant > 0.0)
+		return nullptr;
+	value = pad.getSource();
+	return pad;
+}
+
 struct ConvertDequantMaxPoolQuantPattern final
 	: OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
@@ -271,6 +284,8 @@ struct ConvertDequantMaxPoolQuantPattern final
 			return failure();
 		linalg::GenericOp dequantOp = nullptr;
 		linalg::GenericOp transposeOp = nullptr;
+		tensor::PadOp padOp = nullptr;
+		bool padAboveTranspose = false;
 		Value shapeCarrier = nullptr;
 		AffineMap windowMap;
 		AffineMap kernelMap;
@@ -285,6 +300,7 @@ struct ConvertDequantMaxPoolQuantPattern final
 		// its native layout.
 		for (int idx = 0; idx < 2; ++idx) {
 			Value v = poolOp.getDpsInputs()[idx];
+			tensor::PadOp candidatePad = lookThroughPad(v);
 			auto producer = v.getDefiningOp<linalg::GenericOp>();
 			if (!producer)
 				continue;
@@ -298,12 +314,19 @@ struct ConvertDequantMaxPoolQuantPattern final
 					thisWindow = permMap->compose(thisWindow);
 					candidateTranspose = producer;
 					source = producer.getDpsInputs()[0];
+					if (!candidatePad)
+						candidatePad = lookThroughPad(source);
 					producer = source.getDefiningOp<linalg::GenericOp>();
 					if (!producer)
 						continue;
 				}
 			}
 			if (matchDequantBody(producer)) {
+				padOp = candidatePad;
+				padAboveTranspose =
+					candidatePad && candidateTranspose &&
+					candidateTranspose.getDpsInputs()[0] !=
+						candidatePad.getResult();
 				dequantOp = producer;
 				transposeOp = candidateTranspose;
 				windowMap = thisWindow;
@@ -312,7 +335,8 @@ struct ConvertDequantMaxPoolQuantPattern final
 				break;
 			}
 		}
-		if (!dequantOp || !shapeCarrier)
+		// A pad on the pool side of the transpose would need its bounds permuted.
+		if (!dequantOp || !shapeCarrier || padAboveTranspose)
 			return failure();
 		if (!dequantOp.getResult(0).hasOneUse())
 			return failure();
@@ -336,6 +360,16 @@ struct ConvertDequantMaxPoolQuantPattern final
 
 		Location loc = quantOp.getLoc();
 		Value origI8 = dequantOp.getDpsInputs()[0];
+		if (padOp) {
+			// The requantization clamps -inf to -128, so padding with -128 is
+			// exact even for a window that holds nothing but padding.
+			auto paddedTy = cast<RankedTensorType>(padOp.getType())
+								.clone(rewriter.getIntegerType(8));
+			Value lowest = rewriter.create<arith::ConstantOp>(
+				loc, rewriter.getI8IntegerAttr(-128));
+			origI8 = rewriter.create<tensor::PadOp>(loc, paddedTy, origI8,
+				padOp.getMixedLowPad(), padOp.getMixedHighPad(), lowest);
+		}
 		auto shapeCarrierTy = cast<RankedTensorType>(shapeCarrier.getType());
 		Value i8Kernel = rewriter.create<tensor::EmptyOp>(
 			loc, shapeCarrierTy.getShape(), rewriter.getIntegerType(8));
@@ -370,6 +404,8 @@ struct ConvertDequantMaxPoolQuantPattern final
 		rewriter.eraseOp(fillOp);
 		if (transposeOp)
 			rewriter.eraseOp(transposeOp);
+		if (padOp)
+			rewriter.eraseOp(padOp);
 		rewriter.eraseOp(dequantOp);
 		return success();
 	}
@@ -1209,6 +1245,307 @@ struct FlattenMatmulLike4DToMatmulPattern final
 	}
 };
 
+// out + sext(in) * sext(weight)
+static bool isMulAccBody(linalg::GenericOp op) {
+	Block &body = op.getRegion().front();
+	auto add = body.getTerminator()->getOperand(0).getDefiningOp<arith::AddIOp>();
+	if (!add)
+		return false;
+	Value other = add.getLhs() == body.getArgument(2) ? add.getRhs()
+		: add.getRhs() == body.getArgument(2)		  ? add.getLhs()
+													  : Value();
+	auto mul = other ? other.getDefiningOp<arith::MulIOp>() : nullptr;
+	if (!mul)
+		return false;
+	auto lhs = mul.getLhs().getDefiningOp<arith::ExtSIOp>();
+	auto rhs = mul.getRhs().getDefiningOp<arith::ExtSIOp>();
+	return lhs && rhs && lhs.getIn() == body.getArgument(0) &&
+		rhs.getIn() == body.getArgument(1);
+}
+
+// Rewrites a 1x1 int8 convolution, which IREE spells as
+//   feat (h*s, w*s, c), weight (c, f) or (f, c) -> out (h, w, f),
+// to a matmul over flattened pixels. A stride only selects pixels, so it becomes
+// a copy of the sampled input.
+struct FlattenPointwiseConvToMatmulPattern final
+	: OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp conv, PatternRewriter &rewriter) const override {
+		if (!conv.hasPureTensorSemantics() || conv.getNumLoops() != 4 ||
+			conv.getNumDpsInputs() != 2 || conv.getNumDpsInits() != 1 ||
+			conv.getNumParallelLoops() != 3 ||
+			conv.getIteratorTypesArray()[3] != utils::IteratorType::reduction)
+			return failure();
+		Value feat = conv.getDpsInputs()[0], weight = conv.getDpsInputs()[1];
+		auto featType = dyn_cast<RankedTensorType>(feat.getType());
+		auto weightType = dyn_cast<RankedTensorType>(weight.getType());
+		auto outType =
+			dyn_cast<RankedTensorType>(conv.getDpsInits()[0].getType());
+		if (!featType || !weightType || !outType || !featType.hasStaticShape() ||
+			!weightType.hasStaticShape() || !outType.hasStaticShape() ||
+			featType.getRank() != 3 || weightType.getRank() != 2 ||
+			outType.getRank() != 3 || !featType.getElementType().isInteger(8) ||
+			!weightType.getElementType().isInteger(8) ||
+			!outType.getElementType().isInteger(32))
+			return failure();
+
+		AffineExpr h, w, f, c;
+		bindDims(rewriter.getContext(), h, w, f, c);
+		SmallVector<AffineMap> maps = conv.getIndexingMapsArray();
+		AffineMap featMap = maps[0], weightMap = maps[1];
+		auto getStride = [](AffineExpr expr, AffineExpr dim) -> int64_t {
+			if (expr == dim)
+				return 1;
+			auto mul = dyn_cast<AffineBinaryOpExpr>(expr);
+			if (!mul || mul.getKind() != AffineExprKind::Mul ||
+				mul.getLHS() != dim)
+				return 0;
+			auto factor = dyn_cast<AffineConstantExpr>(mul.getRHS());
+			return factor ? factor.getValue() : 0;
+		};
+		int64_t strideH = getStride(featMap.getResult(0), h);
+		int64_t strideW = getStride(featMap.getResult(1), w);
+		bool weightIsFC = weightMap.getResult(0) == f && weightMap.getResult(1) == c;
+		bool weightIsCF = weightMap.getResult(0) == c && weightMap.getResult(1) == f;
+		if (strideH <= 0 || strideW <= 0 || featMap.getResult(2) != c ||
+			(!weightIsFC && !weightIsCF) ||
+			maps[2] != AffineMap::get(4, 0, {h, w, f}, rewriter.getContext()) ||
+			!isMulAccBody(conv))
+			return failure();
+
+		Location loc = conv.getLoc();
+		int64_t H = outType.getDimSize(0), W = outType.getDimSize(1);
+		int64_t F = outType.getDimSize(2), C = featType.getDimSize(2);
+		if (featType.getDimSize(0) != H || featType.getDimSize(1) != W) {
+			Value sampled = rewriter.create<tensor::EmptyOp>(
+				loc, ArrayRef<int64_t>{H, W, C}, featType.getElementType());
+			AffineExpr x, y, z;
+			bindDims(rewriter.getContext(), x, y, z);
+			SmallVector<AffineMap> copyMaps{
+				AffineMap::get(3, 0, {x * strideH, y * strideW, z},
+					rewriter.getContext()),
+				rewriter.getMultiDimIdentityMap(3)};
+			SmallVector<utils::IteratorType> parallel(
+				3, utils::IteratorType::parallel);
+			feat = rewriter
+					   .create<linalg::GenericOp>(loc, sampled.getType(), feat,
+						   sampled, copyMaps, parallel,
+						   [](OpBuilder &b, Location l, ValueRange args) {
+							   b.create<linalg::YieldOp>(l, args[0]);
+						   })
+					   .getResult(0);
+		}
+		if (weightIsFC) {
+			Value empty = rewriter.create<tensor::EmptyOp>(
+				loc, ArrayRef<int64_t>{C, F}, weightType.getElementType());
+			weight = rewriter
+						 .create<linalg::TransposeOp>(
+							 loc, weight, empty, ArrayRef<int64_t>{1, 0})
+						 ->getResult(0);
+		}
+		SmallVector<ReassociationIndices> pixels = {{0, 1}, {2}};
+		Value lhs = rewriter.create<tensor::CollapseShapeOp>(loc, feat, pixels);
+		Value init = rewriter.create<tensor::CollapseShapeOp>(
+			loc, conv.getDpsInits()[0], pixels);
+		Value product = rewriter
+							.create<linalg::MatmulOp>(loc, init.getType(),
+								ValueRange{lhs, weight}, init)
+							->getResult(0);
+		rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(
+			conv, outType, product, pixels);
+		return success();
+	}
+
+};
+
+// Whether `conv` ends in the biased i8 store that LowerTileToISA maps to the
+// convolution loop: an i32 bias add, then elementwise ops down to i8.
+static bool feedsBiasedInt8Store(linalg::GenericOp conv) {
+	Value value = conv.getResult(0);
+	bool hasBias = false;
+	while (value.hasOneUse()) {
+		Operation *user = *value.user_begin();
+		if (isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp>(user)) {
+			value = user->getResult(0);
+			continue;
+		}
+		auto elementwise = dyn_cast<linalg::GenericOp>(user);
+		if (!elementwise || elementwise.getNumResults() != 1 ||
+			elementwise.getNumParallelLoops() != elementwise.getNumLoops())
+			return false;
+		if (!hasBias) {
+			Block &body = elementwise.getRegion().front();
+			auto add = dyn_cast<arith::AddIOp>(body.front());
+			if (!add || !isa<BlockArgument>(add.getLhs()) ||
+				!isa<BlockArgument>(add.getRhs()))
+				return false;
+			hasBias = true;
+		}
+		value = elementwise.getResult(0);
+		if (getElementTypeOrSelf(value).isInteger(8))
+			return true;
+	}
+	return false;
+}
+
+// Rewrites an int8 convolution that the convolution loop cannot store, because
+// it has no bias or keeps its i32 result, to a matmul over gathered windows:
+//   feat (h*s + y, w*s + x, c), weight (y, x, c, f) -> out (h, w, f).
+struct GatherConvWindowsToMatmulPattern final
+	: OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp conv, PatternRewriter &rewriter) const override {
+		if (!conv.hasPureTensorSemantics() || conv.getNumLoops() != 6 ||
+			conv.getNumDpsInputs() != 2 || conv.getNumDpsInits() != 1)
+			return failure();
+		auto parallel = utils::IteratorType::parallel;
+		auto reduction = utils::IteratorType::reduction;
+		if (conv.getIteratorTypesArray() !=
+			SmallVector<utils::IteratorType>{parallel, parallel, parallel,
+				reduction, reduction, reduction})
+			return failure();
+		Value feat = conv.getDpsInputs()[0], weight = conv.getDpsInputs()[1];
+		auto featType = dyn_cast<RankedTensorType>(feat.getType());
+		auto weightType = dyn_cast<RankedTensorType>(weight.getType());
+		auto outType =
+			dyn_cast<RankedTensorType>(conv.getDpsInits()[0].getType());
+		if (!featType || !weightType || !outType || !featType.hasStaticShape() ||
+			!weightType.hasStaticShape() || !outType.hasStaticShape() ||
+			!featType.getElementType().isInteger(8) ||
+			!weightType.getElementType().isInteger(8) ||
+			!outType.getElementType().isInteger(32))
+			return failure();
+
+		MLIRContext *ctx = rewriter.getContext();
+		AffineExpr h, w, f, y, x, c;
+		bindDims(ctx, h, w, f, y, x, c);
+		SmallVector<AffineMap> maps = conv.getIndexingMapsArray();
+		if (maps[1] != AffineMap::get(6, 0, {y, x, c, f}, ctx) ||
+			maps[2] != AffineMap::get(6, 0, {h, w, f}, ctx) ||
+			!isMulAccBody(conv) || feedsBiasedInt8Store(conv))
+			return failure();
+
+		// The windows drop the filter dimension from the feature map.
+		SmallVector<AffineExpr> toWindow = {getAffineDimExpr(0, ctx),
+			getAffineDimExpr(1, ctx), getAffineConstantExpr(0, ctx),
+			getAffineDimExpr(2, ctx), getAffineDimExpr(3, ctx),
+			getAffineDimExpr(4, ctx)};
+		AffineMap windowMap = maps[0].replaceDimsAndSymbols(toWindow, {}, 5, 0);
+		int64_t H = outType.getDimSize(0), W = outType.getDimSize(1);
+		SmallVector<int64_t> windowShape = {H, W};
+		llvm::append_range(windowShape, weightType.getShape().drop_back());
+
+		Location loc = conv.getLoc();
+		Value empty = rewriter.create<tensor::EmptyOp>(
+			loc, windowShape, featType.getElementType());
+		SmallVector<AffineMap> copyMaps{
+			windowMap, rewriter.getMultiDimIdentityMap(5)};
+		SmallVector<utils::IteratorType> copyLoops(5, parallel);
+		Value windows = rewriter
+							.create<linalg::GenericOp>(loc, empty.getType(),
+								feat, empty, copyMaps, copyLoops,
+								[](OpBuilder &b, Location l, ValueRange args) {
+									b.create<linalg::YieldOp>(l, args[0]);
+								})
+							.getResult(0);
+		SmallVector<ReassociationIndices> pixels = {{0, 1}, {2}};
+		Value lhs = rewriter.create<tensor::CollapseShapeOp>(
+			loc, windows, SmallVector<ReassociationIndices>{{0, 1}, {2, 3, 4}});
+		Value rhs = rewriter.create<tensor::CollapseShapeOp>(
+			loc, weight, SmallVector<ReassociationIndices>{{0, 1, 2}, {3}});
+		Value init = rewriter.create<tensor::CollapseShapeOp>(
+			loc, conv.getDpsInits()[0], pixels);
+		Value product = rewriter
+							.create<linalg::MatmulOp>(
+								loc, init.getType(), ValueRange{lhs, rhs}, init)
+							->getResult(0);
+		rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(
+			conv, outType, product, pixels);
+		return success();
+	}
+};
+
+// Splits an int8 batch matmul into one matmul per batch, the largest unit
+// Gemmini runs.
+struct SplitBatchMatmulPattern final
+	: OpRewritePattern<linalg::BatchMatmulOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::BatchMatmulOp batched, PatternRewriter &rewriter) const override {
+		if (!batched.hasPureTensorSemantics() ||
+			batched.hasUserDefinedMaps())
+			return failure();
+		SmallVector<Value> operands = {batched.getDpsInputs()[0],
+			batched.getDpsInputs()[1], batched.getDpsInits()[0]};
+		for (Value operand : operands) {
+			auto type = cast<RankedTensorType>(operand.getType());
+			unsigned width = operand == operands[2] ? 32 : 8;
+			if (!type.hasStaticShape() || !type.getElementType().isInteger(width))
+				return failure();
+		}
+
+		Location loc = batched.getLoc();
+		Attribute zero = rewriter.getIndexAttr(0), one = rewriter.getIndexAttr(1);
+		auto outType = cast<RankedTensorType>(operands[2].getType());
+		Value result = operands[2];
+		for (int64_t batch = 0; batch < outType.getDimSize(0); ++batch) {
+			SmallVector<OpFoldResult> offsets = {
+				rewriter.getIndexAttr(batch), zero, zero};
+			SmallVector<OpFoldResult> strides(3, one);
+			auto getSizes = [&](RankedTensorType type) {
+				return SmallVector<OpFoldResult>{one,
+					rewriter.getIndexAttr(type.getDimSize(1)),
+					rewriter.getIndexAttr(type.getDimSize(2))};
+			};
+			SmallVector<Value> slices;
+			for (Value operand : operands) {
+				auto type = cast<RankedTensorType>(operand.getType());
+				auto sliceType = RankedTensorType::get(
+					type.getShape().drop_front(), type.getElementType());
+				slices.push_back(rewriter.create<tensor::ExtractSliceOp>(loc,
+					sliceType, operand, offsets, getSizes(type), strides));
+			}
+			Value product = rewriter
+								.create<linalg::MatmulOp>(loc,
+									slices[2].getType(),
+									ValueRange{slices[0], slices[1]}, slices[2])
+								->getResult(0);
+			result = rewriter.create<tensor::InsertSliceOp>(
+				loc, product, result, offsets, getSizes(outType), strides);
+		}
+		rewriter.replaceOp(batched, result);
+		return success();
+	}
+};
+
+// Folds truncf(constant) with the rounding the op itself performs. The upstream
+// folder declines when the conversion is inexact, which leaves f64 quantization
+// scales in the IR and hides every requantization from the matmul store fold.
+struct FoldInexactTruncFConstant final : OpRewritePattern<arith::TruncFOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		arith::TruncFOp op, PatternRewriter &rewriter) const override {
+		FloatAttr source;
+		auto type = dyn_cast<FloatType>(op.getType());
+		if (!type || op.getRoundingmode() ||
+			!matchPattern(op.getIn(), m_Constant(&source)))
+			return failure();
+		APFloat value = source.getValue();
+		bool losesInfo;
+		value.convert(type.getFloatSemantics(), APFloat::rmNearestTiesToEven,
+			&losesInfo);
+		rewriter.replaceOpWithNewOp<arith::ConstantOp>(
+			op, rewriter.getFloatAttr(type, value));
+		return success();
+	}
+};
+
 struct GemminiPreprocessPass final
 	: public impl::GemminiPreprocessPassBase<GemminiPreprocessPass> {
 	void runOnOperation() override {
@@ -1219,7 +1556,10 @@ struct GemminiPreprocessPass final
 		// re-unifies as a single linalg.generic AFTER bufferization. The
 		// head-split fold lives in LowerTileToISA.cpp instead, as a fall-
 		// back when the simple matmul+rescale match fails.
-		patterns.add<ConvertDequantMaxPoolQuantPattern,
+		patterns.add<FoldInexactTruncFConstant,
+			FlattenPointwiseConvToMatmulPattern,
+			GatherConvWindowsToMatmulPattern, SplitBatchMatmulPattern,
+			ConvertDequantMaxPoolQuantPattern,
 			FoldF32BiasQDQIntoI32MatmulPattern,
 			SinkExpandPastI32QDQPattern,
 			MaterializeBTransposeAsLinalgTransposePattern,

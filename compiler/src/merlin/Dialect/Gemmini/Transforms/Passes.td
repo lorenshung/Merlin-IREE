@@ -56,6 +56,21 @@ def GemminiLowerToIREEPass :
   ];
 }
 
+def GemminiSelectWorkgroupTilePass :
+    InterfacePass<"gemmini-select-workgroup-tile", "mlir::FunctionOpInterface"> {
+  let summary = "Size LOOP_WS matmul workgroups from the final dispatch body";
+  let description = [{
+    LOOP_WS sequences its own mvin/compute/mvout, and LegalizeForLLVMExport tiles
+    a matmul for the scratchpad and accumulator. A workgroup therefore only needs
+    to be split when a software epilogue would need a stack temporary for the
+    accumulator tile. This pass runs first in the dispatch pipeline, after fusion.
+  }];
+  let options = [
+    Option<"maxTile", "max-tile", "int64_t", /*default=*/"64",
+           "M and N bound for workgroups that need a stack temporary.">
+  ];
+}
+
 def GemminiLowerTileToISAPass :
     InterfacePass<"gemmini-lower-tile-to-isa", "mlir::FunctionOpInterface"> {
   let summary = "Bridge gemmini.matmul_tile/conv2d (tensor-like) onto "

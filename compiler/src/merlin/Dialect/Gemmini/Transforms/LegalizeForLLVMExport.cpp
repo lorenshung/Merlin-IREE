@@ -594,6 +594,28 @@ struct GemminiComputeAccumulatedLowering
 	int64_t addrLen;
 };
 
+// IREE's metadata op preserves binding byte offsets until binding optimization
+// is complete. Its offset is in elements and includes subview offsets, including
+// runtime workgroup indices. Extract the pointer from the returned zero-offset
+// base, then add the offset exactly once. Do not walk back separately to the
+// binding.
+static Value getElementAddress(
+	Value memref, Location loc, ConversionPatternRewriter &rewriter) {
+	auto metadata = rewriter.create<
+		mlir::iree_compiler::IREE::Codegen::ExtractStridedMetadataOp>(
+		loc, memref);
+	Value base = rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
+		loc, metadata.getBaseBuffer());
+	auto type = cast<MemRefType>(memref.getType());
+	Value bytes = rewriter.create<arith::ConstantIndexOp>(
+		loc, type.getElementTypeBitWidth() / 8);
+	Value offset =
+		rewriter.create<arith::MulIOp>(loc, metadata.getOffset(), bytes);
+	Value pointer = rewriter.create<arith::AddIOp>(loc, base, offset);
+	return rewriter.create<arith::IndexCastOp>(
+		loc, rewriter.getI64Type(), pointer);
+}
+
 class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 	void gemminiLoopWs(size_t i, size_t j, size_t k, size_t padI, size_t padJ,
 		size_t padK, Value &a, Value &b, Value &d, Value &c, size_t aRowStride,
@@ -1969,22 +1991,8 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
         if (failed(aStride) || failed(bStride) || failed(cStride) || failed(dStride))
           return tileMatMulOp.emitOpError(
               "requires static nonnegative row strides and unit inner strides");
-        // IREE's metadata op preserves binding byte offsets until binding
-        // optimization is complete. Its offset is in elements and includes
-        // subview offsets, including runtime workgroup indices. Extract the
-        // pointer from the returned zero-offset base, then add the offset
-        // exactly once. Do not walk back separately to the binding.
-        auto address = [&](Value memref) -> Value {
-          auto metadata = rewriter.create<
-              mlir::iree_compiler::IREE::Codegen::ExtractStridedMetadataOp>(loc, memref);
-          Value base = rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-              loc, metadata.getBaseBuffer());
-          auto type = cast<MemRefType>(memref.getType());
-          Value bytes = rewriter.create<arith::ConstantIndexOp>(
-              loc, type.getElementTypeBitWidth() / 8);
-          Value offset = rewriter.create<arith::MulIOp>(loc, metadata.getOffset(), bytes);
-          Value pointer = rewriter.create<arith::AddIOp>(loc, base, offset);
-          return rewriter.create<arith::IndexCastOp>(loc, i64Type, pointer);
+        auto address = [&](Value memref) {
+          return getElementAddress(memref, loc, rewriter);
         };
         Value aArrayindexCastOp = address(aArray);
         Value bArrayindexCastOp = address(bArray);
@@ -2353,6 +2361,34 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 };
 
 class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
+	// Pixels from one output row to the next. Larger than the output width when
+	// the convolution writes into a slice of a padded buffer.
+	static FailureOr<int64_t> getOutputRowPitch(MemRefType type) {
+		SmallVector<int64_t> strides;
+		int64_t offset;
+		if (type.getRank() != 4 || type.getDimSize(0) != 1 ||
+			failed(type.getStridesAndOffset(strides, offset)) ||
+			strides[3] != 1 || strides[2] != type.getDimSize(3) ||
+			ShapedType::isDynamic(strides[1]) || strides[1] % strides[2] != 0)
+			return failure();
+		return strides[1] / strides[2];
+	}
+
+	// True when elements are packed in row-major order from the offset on.
+	static bool isPacked(MemRefType type) {
+		SmallVector<int64_t> strides;
+		int64_t offset;
+		if (!type.hasStaticShape() ||
+			failed(type.getStridesAndOffset(strides, offset)))
+			return false;
+		int64_t expected = 1;
+		for (int64_t i = type.getRank() - 1; i >= 0; --i) {
+			if (type.getDimSize(i) != 1 && strides[i] != expected)
+				return false;
+			expected *= type.getDimSize(i);
+		}
+		return true;
+	}
 
 	void gemminiLoopConvWs(int batchSize, int inDim, int inChannels,
 		int outChannels, int outDim, int poolOutDim, int stride, int padding,
@@ -2371,9 +2407,13 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 		uint64_t rs1 = (uint64_t)outChannels << 48 |
 			(uint64_t)inChannels << 32 | (uint64_t)inDim << 16 |
 			(uint64_t)batchSize;
+		// The hardware reads out_col_dim only to step the output address by row.
+		uint64_t outPitch = outDim;
+		if (noPool)
+			outPitch = *getOutputRowPitch(
+				cast<MemRefType>(tileConvOp.getOutput().getType()));
 		uint64_t rs2 = (uint64_t)padding << 56 | (uint64_t)stride << 48 |
-			(uint64_t)outDim << 32 | (uint64_t)poolOutDim << 16 |
-			(uint64_t)outDim;
+			outPitch << 32 | (uint64_t)poolOutDim << 16 | (uint64_t)outDim;
 		TypedAttr rs1Attr = rewriter.getI64IntegerAttr(rs1);
 		TypedAttr rs2Attr = rewriter.getI64IntegerAttr(rs2);
 		Value rs1Value = rewriter.create<arith::ConstantOp>(loc, rs1Attr);
@@ -2977,6 +3017,8 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 			inColDim + (inputDilation - 1) * (inColDim - 1);
 
 		int porowEnd = poolOutRowDim;
+		const int64_t outputRowPitch = *getOutputRowPitch(
+			cast<MemRefType>(tileConvOp.getOutput().getType()));
 
 		for (int b = 0; b < batchSize; b += batches) {
 			for (int porow = 0; porow < porowEnd; porow += porows) {
@@ -3001,7 +3043,7 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 										rewriter.getI64IntegerAttr(
 											((b * poolOutRowDim *
 													 poolOutColDim +
-												 porow * poolOutColDim +
+												 porow * outputRowPitch +
 												 pocol) *
 													outChannels +
 												poch) *
@@ -3321,24 +3363,21 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 		bool transWeight0132 = tileConvOp.getTransWeight0132();
 		Location loc = tileConvOp.getLoc();
 		IntegerType i64Type = rewriter.getI64Type();
-		Value inputExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(loc, input);
-		Value inputIndexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, inputExtractOp);
-		Value outputExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-				loc, output);
-		Value outputIndexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, outputExtractOp);
-		Value biasExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(loc, bias);
-		Value biasIndexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, biasExtractOp);
-		Value weightsExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-				loc, weights);
-		Value weightsIndexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, weightsExtractOp);
+		auto outputType = cast<MemRefType>(output.getType());
+		auto outputPitch = getOutputRowPitch(outputType);
+		if (failed(outputPitch) || !isPacked(inputType) || !isPacked(biasType) ||
+			!isPacked(cast<MemRefType>(weights.getType())))
+			return tileConvOp.emitOpError(
+				"requires packed operands and a static output row pitch");
+		// Only the hardware loop takes a row pitch.
+		if (*outputPitch != outColDim &&
+			(poolSize != 0 || inRowDim != inColDim || outRowDim != outColDim))
+			return tileConvOp.emitOpError(
+				"padded output needs a square convolution without pooling");
+		Value inputIndexCastOp = getElementAddress(input, loc, rewriter);
+		Value outputIndexCastOp = getElementAddress(output, loc, rewriter);
+		Value biasIndexCastOp = getElementAddress(bias, loc, rewriter);
+		Value weightsIndexCastOp = getElementAddress(weights, loc, rewriter);
 		const bool noPool = poolSize == 0;
 		if (noPool) {
 			poolSize = 1;
