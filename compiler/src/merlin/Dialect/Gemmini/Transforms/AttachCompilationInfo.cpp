@@ -43,6 +43,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/Support/raw_ostream.h"
+#include <numeric>
 
 namespace mlir::iree_compiler::Gemmini {
 
@@ -184,7 +185,12 @@ static std::string buildGemminiDispatchPipeline(int64_t dim, int64_t addrLen,
 	int64_t dataflow, bool loopWs, bool dispatchDebug) {
 	std::string result;
 	llvm::raw_string_ostream os(result);
-	os << "iree-codegen-llvmcpu-bufferization-pipeline,"
+	os << "iree-codegen-tile-and-distribute-to-workgroups-using-forall-op,"
+		  "iree-codegen-bufferize-dispatch-tensor-load-store,"
+		  "iree-codegen-combine-result-layout-transformation,"
+		  "canonicalize,cse,iree-codegen-propagate-dispatch-size-bounds,"
+		  "iree-codegen-forall-to-for,"
+		  "iree-codegen-llvmcpu-bufferization-pipeline,"
 		  "gemmini-lower-tile-to-isa{dataflow=" << dataflow << "},"
 		  "canonicalize,"
 		  "cse,"
@@ -228,9 +234,11 @@ namespace {
 // Capping the workgroup at M=dim forces every dispatch to enter the
 // `spTiledMatmulWs(tileI=1, ...)` path that mlp_wide already exercises
 // successfully. The IREE dispatch distributor splits the matmul across
-// ceil(M/dim) workgroups; the plugin sees each as a clean M=dim sub-matmul.
+// output workgroups. Divisor tiles also bound N and avoid partial tiles;
+// the reduction dimension remains whole.
 static IREE::Codegen::CompilationInfoAttr buildCompilationInfo(
-	MLIRContext *ctx, StringRef pipelineString, int64_t dim) {
+	MLIRContext *ctx, StringRef pipelineString, int64_t dim,
+    int64_t nTile = 0) {
 	Attribute pipelineAttr =
 		IREE::Codegen::PassPipelineAttr::get(ctx, pipelineString);
 	// Use the auto-generated AttrDef::get that takes the pipelineAttr as a
@@ -247,7 +255,7 @@ static IREE::Codegen::CompilationInfoAttr buildCompilationInfo(
 	// `IREE::CPU::LoweringConfigAttr::getWorkgroupTileSizes()` (see
 	// `IREECPUAttrs.cpp:216` -> `TilingLevel::DistributionTiles`).
 	auto distTilingLevel = IREE::Codegen::LoweringConfigTilingLevelAttr::get(
-		ctx, /*sizes=*/ArrayRef<int64_t>{dim, 0, 0},
+		ctx, /*sizes=*/ArrayRef<int64_t>{dim, nTile, 0},
 		/*interchange=*/ArrayRef<int64_t>{},
 		/*scalableFlags=*/ArrayRef<bool>{});
 	SmallVector<NamedAttribute> items;
@@ -316,7 +324,19 @@ struct GemminiAttachCompilationInfoPass final
 					hasGemminiMatmulElementTypes(matmul.getDpsInputs()[0],
 						matmul.getDpsInputs()[1], matmul.getDpsInits()[0],
 						enableFP8Matmul)) {
-					setCompilationInfo(op, info);
+					// Bound both output dimensions of a static named matmul.
+                    // Exact divisors avoid dynamic
+                    // partial tiles in this Gemmini pipeline.
+                    auto bounds = matmul.getStaticLoopRanges();
+                    if (bounds.size() == 3 && bounds[0] > 0 && bounds[1] > 0) {
+                      auto tiledInfo = buildCompilationInfo(&getContext(),
+                          pipelineString, std::gcd(bounds[0], this->dim.getValue()),
+                          std::gcd(bounds[1], this->dim.getValue()));
+                      setCompilationInfo(op, tiledInfo);
+                    } else {
+                      op->emitError("Gemmini static matmul tiling requires static M/N");
+                      signalPassFailure();
+                    }
 				}
 				return;
 			}

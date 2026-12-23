@@ -24,6 +24,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "mlir/IR/Dominance.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include <functional>
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiOps.h"
@@ -38,6 +41,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 using namespace mlir;
@@ -1249,6 +1253,36 @@ struct LowerMatmulTileToISA final : OpRewritePattern<MatmulTileOp> {
 // gemmini.* tensor-tier. The gemmini tensor ops still exist for the host-
 // IR debug path (lowerBackToIREE=true), but inside the dispatch we go
 // straight from linalg to ISA.
+// Collect only speculatable, effect-free dependencies in the same block.
+// Do not move allocations, loads, stores, or a potentially trapping index
+// calculation. Failure leaves the IR untouched and the epilogue unfused.
+static LogicalResult makeFoldOperandsAvailable(
+    ValueRange values, Operation *anchor, PatternRewriter &rewriter) {
+  DominanceInfo dominance(anchor->getParentOp());
+  SmallVector<Operation *> ordered;
+  llvm::SmallPtrSet<Operation *, 16> visited;
+  std::function<LogicalResult(Value)> collect = [&](Value value) {
+    if (!value || dominance.dominates(value, anchor))
+      return success();
+    Operation *def = value.getDefiningOp();
+    if (!def || def->getBlock() != anchor->getBlock() || !isPure(def))
+      return failure();
+    if (!visited.insert(def).second)
+      return success();
+    for (Value operand : def->getOperands())
+      if (failed(collect(operand)))
+        return failure();
+    ordered.push_back(def);
+    return success();
+  };
+  for (Value value : values)
+    if (failed(collect(value)))
+      return failure();
+  for (Operation *def : ordered)
+    rewriter.moveOpBefore(def, anchor);
+  return success();
+}
+
 struct LowerBufferizedLinalgMatmulToTileMatmul final
 	: OpRewritePattern<linalg::MatmulOp> {
 	LowerBufferizedLinalgMatmulToTileMatmul(
@@ -1291,6 +1325,7 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 			return rewriter.notifyMatchFailure(
 				op, "unsupported Gemmini matmul element types");
 		}
+
 
 		Location loc = op.getLoc();
 
@@ -1413,6 +1448,13 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 			tryMatchF32BiasI32ToI8Rescale(op);
 		std::optional<ChainedResidualFoldMatch> chainedFold;
 		std::optional<HeadRescaleSplitMatch> headSplit;
+        if (fold && failed(makeFoldOperandsAvailable(
+                ValueRange{fold->outI8, fold->biasMemRef}, op, rewriter)))
+          fold.reset();
+        if (f32BiasFold && failed(makeFoldOperandsAvailable(
+                ValueRange{f32BiasFold->outI8, f32BiasFold->biasF32},
+                op, rewriter)))
+          f32BiasFold.reset();
 		if (fold.has_value()) {
 			cArray = fold->outI8;
 			accScale = llvm::APFloat(fold->accScale);
@@ -1489,6 +1531,9 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 			// of the original i32 destination (the new body's first 8 ops
 			// are gone — the input bb-arg IS already the intermediate i8).
 			chainedFold = tryMatchChainedResidualRescale(op);
+            if (chainedFold && failed(makeFoldOperandsAvailable(
+                    ValueRange{chainedFold->biasMemRef}, op, rewriter)))
+              chainedFold.reset();
 			if (chainedFold.has_value()) {
 				auto destTy = cast<MemRefType>(out.getType());
 				auto i8MemTy = MemRefType::get(
@@ -1512,6 +1557,9 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 				// read the alloca with the first 8 ops dropped (bb-arg
 				// becomes the i8 intermediate directly).
 				headSplit = tryMatchHeadRescaleAndSplit(op);
+                if (headSplit && failed(makeFoldOperandsAvailable(
+                        ValueRange{headSplit->biasMemRef}, op, rewriter)))
+                  headSplit.reset();
 				if (headSplit.has_value()) {
 					auto destTy = cast<MemRefType>(out.getType());
 					auto i8MemTy = MemRefType::get(

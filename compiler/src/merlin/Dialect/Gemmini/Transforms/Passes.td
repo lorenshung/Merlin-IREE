@@ -161,6 +161,7 @@ def GemminiAttachCompilationInfoPass :
                 "ops, pinning a textual pass_pipeline that runs the gemmini "
                 "recovery + ISA-tier lowering inside the dispatch.";
   let dependentDialects = [
+    "mlir::iree_compiler::Gemmini::GemminiDialect",
     "mlir::iree_compiler::IREE::Codegen::IREECodegenDialect",
     "mlir::iree_compiler::IREE::CPU::IREECPUDialect"
   ];
