@@ -226,7 +226,6 @@ static bool isMaximumFPoolBody(linalg::GenericOp op) {
 	return count == 1;
 }
 
-// Steps `value` past a single-use pad with -inf, the identity of maximumf.
 static tensor::PadOp lookThroughPad(Value &value) {
 	auto pad = value.getDefiningOp<tensor::PadOp>();
 	if (!pad || !pad.getResult().hasOneUse() || !pad.getType().hasStaticShape())
@@ -339,7 +338,6 @@ struct ConvertDequantMaxPoolQuantPattern final
 				break;
 			}
 		}
-		// A pad on the pool side of the transpose would need its bounds permuted.
 		if (!dequantOp || !shapeCarrier || padAboveTranspose)
 			return failure();
 		if (!dequantOp.getResult(0).hasOneUse())
@@ -365,8 +363,6 @@ struct ConvertDequantMaxPoolQuantPattern final
 		Location loc = quantOp.getLoc();
 		Value origI8 = dequantOp.getDpsInputs()[0];
 		if (padOp) {
-			// The requantization clamps -inf to -128, so padding with -128 is
-			// exact even for a window that holds nothing but padding.
 			auto paddedTy = cast<RankedTensorType>(padOp.getType())
 								.clone(rewriter.getIntegerType(8));
 			Value lowest = rewriter.create<arith::ConstantOp>(
@@ -1249,7 +1245,6 @@ struct FlattenMatmulLike4DToMatmulPattern final
 	}
 };
 
-// out + sext(in) * sext(weight)
 static bool isMulAccBody(linalg::GenericOp op) {
 	Block &body = op.getRegion().front();
 	auto add = body.getTerminator()->getOperand(0).getDefiningOp<arith::AddIOp>();
@@ -1267,7 +1262,6 @@ static bool isMulAccBody(linalg::GenericOp op) {
 		rhs.getIn() == body.getArgument(1);
 }
 
-// Whether the body is out + in * weight in f32, with `in` f32 or widened to it.
 static bool isFloatMulAccBody(linalg::GenericOp op) {
 	Block &body = op.getRegion().front();
 	auto add = body.getTerminator()->getOperand(0).getDefiningOp<arith::AddFOp>();
@@ -1283,10 +1277,8 @@ static bool isFloatMulAccBody(linalg::GenericOp op) {
 	return (widen ? widen.getIn() : mul.getLhs()) == body.getArgument(0);
 }
 
-// Rewrites a 1x1 int8 convolution, which IREE spells as
-//   feat (h*s, w*s, c), weight (c, f) or (f, c) -> out (h, w, f),
-// to a matmul over flattened pixels. A stride only selects pixels, so it becomes
-// a copy of the sampled input.
+// IREE spells a 1x1 convolution as
+//   feat (h*s, w*s, c), weight (c, f) or (f, c) -> out (h, w, f).
 struct FlattenPointwiseConvToMatmulPattern final
 	: OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
@@ -1380,8 +1372,6 @@ struct FlattenPointwiseConvToMatmulPattern final
 
 };
 
-// Whether `conv` ends in the biased i8 store that LowerTileToISA maps to the
-// convolution loop: an i32 bias add, then elementwise ops down to i8.
 static bool feedsBiasedInt8Store(linalg::GenericOp conv) {
 	Value value = conv.getResult(0);
 	bool hasBias = false;
@@ -1410,11 +1400,8 @@ static bool feedsBiasedInt8Store(linalg::GenericOp conv) {
 	return false;
 }
 
-// Rewrites two kinds of convolution to a matmul over gathered windows:
-//   feat (h*s + y, w*s + x, c), weight (y, x, c, f) -> out (h, w, f).
-// One is an int8 convolution that the convolution loop cannot store, because it
-// has no bias or keeps its i32 result. The other is an fp32 convolution, which
-// runs on Rocket and would jump a whole row of filters between multiplies.
+// An fp32 convolution runs on Rocket and would jump a whole row of filters
+// between multiplies.
 struct GatherConvWindowsToMatmulPattern final
 	: OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
@@ -1455,7 +1442,6 @@ struct GatherConvWindowsToMatmulPattern final
 			maps[2] != AffineMap::get(6, 0, {h, w, f}, ctx))
 			return failure();
 
-		// The windows drop the filter dimension from the feature map.
 		SmallVector<AffineExpr> toWindow = {getAffineDimExpr(0, ctx),
 			getAffineDimExpr(1, ctx), getAffineConstantExpr(0, ctx),
 			getAffineDimExpr(2, ctx), getAffineDimExpr(3, ctx),
@@ -1499,8 +1485,6 @@ struct GatherConvWindowsToMatmulPattern final
 	}
 };
 
-// Splits an int8 batch matmul into one matmul per batch, the largest unit
-// Gemmini runs.
 struct SplitBatchMatmulPattern final
 	: OpRewritePattern<linalg::BatchMatmulOp> {
 	using OpRewritePattern::OpRewritePattern;
@@ -1553,9 +1537,6 @@ struct SplitBatchMatmulPattern final
 	}
 };
 
-// Computes an int8 windowed or full sum as a matmul with a constant matrix that
-// counts how often each input element contributes to each output element.
-// Dimensions that are not summed over must be all leading or all trailing.
 struct SumToMatmulPattern final : OpInterfaceRewritePattern<linalg::LinalgOp> {
 	using OpInterfaceRewritePattern::OpInterfaceRewritePattern;
 
@@ -1604,7 +1585,6 @@ struct SumToMatmulPattern final : OpInterfaceRewritePattern<linalg::LinalgOp> {
 		if (!outMap.isProjectedPermutation())
 			return failure();
 
-		// A kept loop indexes one input and one output dimension on its own.
 		auto keptLoop = [&](AffineExpr in, int64_t size, AffineExpr out) {
 			auto loop = dyn_cast<AffineDimExpr>(in);
 			return loop && in == out && size == ranges[loop.getPosition()] &&
@@ -1612,8 +1592,6 @@ struct SumToMatmulPattern final : OpInterfaceRewritePattern<linalg::LinalgOp> {
 					return e.isFunctionOfDim(loop.getPosition());
 				}) == 1;
 		};
-		// Counts the leading or trailing dimensions that hold the kept loops,
-		// stepping over unit dimensions.
 		ArrayRef<int64_t> inShape = inType.getShape(), outShape = outType.getShape();
 		auto matchKept = [&](bool leading, SmallVector<unsigned> &loops) {
 			int64_t in = 0, out = 0, inRank = inShape.size(), outRank = outShape.size();
@@ -1672,7 +1650,6 @@ struct SumToMatmulPattern final : OpInterfaceRewritePattern<linalg::LinalgOp> {
 			cycles > iterations * keep * kScalarCyclesPerElement)
 			return failure();
 
-		// counts is to x from, or its transpose when the kept side leads.
 		SmallVector<int8_t> counts(from * to, 0);
 		SmallVector<int64_t> loops(ranges.size(), 0);
 		auto linearize = [](ArrayRef<int64_t> index, ArrayRef<int64_t> shape) {
@@ -1686,7 +1663,6 @@ struct SumToMatmulPattern final : OpInterfaceRewritePattern<linalg::LinalgOp> {
 				loops[i] = rest % counted[i];
 				rest /= counted[i];
 			}
-			// Kept loops are 0, so the split-off dimensions contribute nothing.
 			int64_t r = linearize(inMap.compose(loops), inShape);
 			int64_t o = linearize(outMap.compose(loops), outShape);
 			if (!keptFirst) {
@@ -1752,8 +1728,7 @@ struct SumToMatmulPattern final : OpInterfaceRewritePattern<linalg::LinalgOp> {
 	}
 };
 
-// Flattens an elementwise sum that will run on Gemmini. IREE would otherwise
-// collapse its loops later and drop the compilation info attached to it.
+// IREE otherwise collapses the loops later and drops the compilation info.
 struct FlattenInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
 
@@ -1784,13 +1759,12 @@ struct FlattenInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
 	}
 };
 
-// Reads the weights of a scalar fp32 matmul by row. Each step of the inner loop
-// otherwise jumps a full weight row and misses the cache.
+// Each inner-loop step of an fp32 matmul on Rocket otherwise jumps a full weight
+// row and misses the cache.
 struct TransposeFloatWeightsPattern final
 	: OpInterfaceRewritePattern<linalg::LinalgOp> {
 	using OpInterfaceRewritePattern::OpInterfaceRewritePattern;
 
-	// Narrower weight matrices stay in the L1 cache in either layout.
 	static constexpr int64_t kMinColumns = 256;
 
 	LogicalResult matchAndRewrite(
@@ -1853,7 +1827,6 @@ struct TransposeFloatWeightsPattern final
 	}
 
   private:
-	// Constants and views of them, so the transpose runs once at load time.
 	static bool isConstantData(Value v) {
 		while (Operation *def = v.getDefiningOp()) {
 			if (matchPattern(v, m_Constant()) ||
@@ -1868,8 +1841,6 @@ struct TransposeFloatWeightsPattern final
 	}
 };
 
-// Views a static i8 tensor whose rows are whole 8-byte words as i64 words, or
-// an i64 tensor as the i8 tensor `type`. Neither direction moves data.
 static Value castToWords(OpBuilder &b, Location loc, Value v) {
 	auto type = cast<RankedTensorType>(v.getType());
 	SmallVector<int64_t> shape(type.getShape());
@@ -1887,8 +1858,6 @@ static bool hasWordRows(Value v) {
 }
 
 // Rocket has no vector unit, so an i8 copy moves one byte per load and store.
-// These two patterns move whole rows as i64 words: the convolution windows
-// gathered for a matmul, and the zero padding around a feature map.
 struct GatherInt8AsWordsPattern final : OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
 
@@ -1954,9 +1923,8 @@ struct PadInt8AsWordsPattern final : OpRewritePattern<tensor::PadOp> {
 	}
 };
 
-// Folds truncf(constant) with the rounding the op itself performs. The upstream
-// folder declines when the conversion is inexact, which leaves f64 quantization
-// scales in the IR and hides every requantization from the matmul store fold.
+// The upstream folder declines when the conversion is inexact, which leaves f64
+// quantization scales in the IR.
 struct FoldInexactTruncFConstant final : OpRewritePattern<arith::TruncFOp> {
 	using OpRewritePattern::OpRewritePattern;
 

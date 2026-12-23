@@ -2368,8 +2368,6 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 };
 
 class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
-	// Pixels from one output row to the next. Larger than the output width when
-	// the convolution writes into a slice of a padded buffer.
 	static FailureOr<int64_t> getOutputRowPitch(MemRefType type) {
 		SmallVector<int64_t> strides;
 		int64_t offset;
@@ -2381,7 +2379,6 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 		return strides[1] / strides[2];
 	}
 
-	// True when elements are packed in row-major order from the offset on.
 	static bool isPacked(MemRefType type) {
 		SmallVector<int64_t> strides;
 		int64_t offset;
@@ -3376,7 +3373,6 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 			!isPacked(cast<MemRefType>(weights.getType())))
 			return tileConvOp.emitOpError(
 				"requires packed operands and a static output row pitch");
-		// Only the hardware loop takes a row pitch.
 		if (*outputPitch != outColDim &&
 			(poolSize != 0 || inRowDim != inColDim || outRowDim != outColDim))
 			return tileConvOp.emitOpError(
@@ -3578,10 +3574,6 @@ void mlir::configureGemminiLegalizeForExportTarget(
 		ConfigNormOp>();
 }
 
-//===----------------------------------------------------------------------===//
-// Elementwise i8 sums through the accumulator.
-//===----------------------------------------------------------------------===//
-
 namespace mlir::iree_compiler::Gemmini {
 
 static llvm::cl::opt<bool> clRoundResidualOperands(
@@ -3593,13 +3585,12 @@ static llvm::cl::opt<bool> clRoundResidualOperands(
 
 namespace {
 
-// sum(coeffs[i] * operand[i]) + constant, then rounded and clamped to [lo, hi].
 struct LinearValue {
 	SmallVector<double> coeffs;
 	double constant = 0;
 	double lo = -INFINITY, hi = INFINITY;
-	int64_t inexactOps = 0; // Float ops whose rounding Gemmini does not mirror.
-	bool scaled = false;	// Went through one f32 multiply.
+	int64_t inexactOps = 0;
+	bool scaled = false;
 	bool rounded = false;
 
 	bool isConstant() const {
@@ -3719,7 +3710,6 @@ static std::optional<LinearValue> evaluate(
 
 } // namespace
 
-// Constants defined outside the body are read on demand.
 static std::optional<LinearValue> getOrEvaluate(
 	Value value, const DenseMap<Value, LinearValue> &values, unsigned numOperands) {
 	auto it = values.find(value);
@@ -3762,7 +3752,6 @@ std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op) {
 		}
 		std::optional<LinearValue> result;
 		if (auto select = dyn_cast<arith::SelectOp>(inner)) {
-			// a > b ? a : b
 			auto cmp = greater.lookup(select.getCondition());
 			if (!cmp || cmp.getLhs() != select.getTrueValue() ||
 				cmp.getRhs() != select.getFalseValue())
@@ -3870,8 +3859,6 @@ bool isStandaloneInt8Sum(linalg::GenericOp op) {
 
 namespace {
 
-// Runs `body(offset, size)` over [0, total) in steps of `step`, with one static
-// size for the loop and another for the remainder.
 static void forEachChunk(OpBuilder &b, Location loc, int64_t total, int64_t step,
 	function_ref<void(OpBuilder &, Value, int64_t)> body) {
 	auto index = [&](int64_t v) {
@@ -3896,8 +3883,8 @@ struct Int8SumEmitter {
 	int64_t dim, addrLen, accRows;
 
 	struct Buffer {
-		Value address; // i64
-		SmallVector<int64_t> strides; // Elements, one per loop.
+		Value address;
+		SmallVector<int64_t> strides;
 		int64_t rowStride = 0;
 		int64_t bytes = 1;
 	};
@@ -3927,7 +3914,6 @@ struct Int8SumEmitter {
 		OpBuilder &b, ArrayRef<Buffer> buffers, int64_t rows, int64_t cols);
 };
 
-// `buffers` holds one entry per load, then the output.
 void Int8SumEmitter::configure(OpBuilder &b, ArrayRef<Buffer> buffers) {
 	const Buffer &out = buffers.back();
 	b.create<ConfigIntrOp>(loc,
@@ -4078,7 +4064,6 @@ LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
 			constant(b, 0x7FFFFFFFFFFFFFFFULL));
 	}
 
-	// Merge trailing loops that are contiguous in every buffer.
 	int64_t cols = shape.pop_back_val();
 	auto contiguous = [&](const Buffer &buffer) {
 		return buffer.strides.empty() ||

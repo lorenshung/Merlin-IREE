@@ -375,8 +375,6 @@ struct GemminiAttachCompilationInfoPass final
 					generic.getNumDpsInits() == 1 &&
 					hasGemminiConvElementTypes(generic.getDpsInputs()[0],
 						generic.getDpsInputs()[1], generic.getDpsInits()[0])) {
-					// The lowering tiles the whole convolution for the
-					// scratchpad and stores i8, so it needs no workgroup tiles.
 					setCompilationInfo(op,
 						buildCompilationInfo(
 							&getContext(), pipelineString, /*dim=*/0));
@@ -404,8 +402,6 @@ static bool isF32Constant(Value value, double expected) {
 		attr.getValueAsDouble() == expected;
 }
 
-// Matches the symmetric i32 -> i8 requantization that LowerTileToISA folds into
-// Gemmini's scaled store, rooted at `acc`. The eight ops must be contiguous.
 static bool startsWithFoldableRequant(Value acc) {
 	if (!acc.hasOneUse())
 		return false;
@@ -444,9 +440,6 @@ static bool isReadOnlyDispatchInput(Value value) {
 	return type && type.getAccess() == IREE::TensorExt::TensorAccess::ReadOnly;
 }
 
-// True when no consumer of the matmul needs an i32 or i8 temporary the size of
-// the workgroup: either the accumulator is the dispatch result, or its requant
-// folds into the store and any remaining epilogue can run in the result buffer.
 static bool needsNoStackTemporary(linalg::MatmulOp matmul) {
 	Value acc = matmul->getResult(0);
 	for (bool sawBias = false;;) {
@@ -486,8 +479,7 @@ static bool needsNoStackTemporary(linalg::MatmulOp matmul) {
 	}
 }
 
-// IREE fuses `acc + bias` into the epilogue of a matmul. The store folds in
-// LowerTileToISA expect the bias add as its own i32 op, so peel it back off.
+// IREE fuses `acc + bias` into the epilogue of a matmul.
 static void splitBiasAddFromEpilogue(linalg::MatmulOp matmul) {
 	Value acc = matmul->getResult(0);
 	if (!acc.hasOneUse())

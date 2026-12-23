@@ -56,9 +56,6 @@ namespace mlir::iree_compiler::Gemmini {
 
 namespace {
 
-// True when `quant` is fptosi(min(max(roundeven(sitofp(source)) + 0, -128), 127))
-// on an i8 source. Every i8 value is an exact f32 integer inside the clamp, so
-// the chain returns its input.
 static bool isIdentityRequant(arith::FPToSIOp quant, Value source) {
 	auto isConstant = [](Value value, double expected) {
 		FloatAttr attr;
@@ -82,7 +79,6 @@ static bool isIdentityRequant(arith::FPToSIOp quant, Value source) {
 		quant.getType().isInteger(8);
 }
 
-// Returns x when `value` is x > 0 ? x : 0, and null otherwise.
 static Value matchReluSource(Value value) {
 	auto select = value.getDefiningOp<arith::SelectOp>();
 	auto compare = select ? select.getCondition().getDefiningOp<arith::CmpIOp>()
@@ -115,8 +111,6 @@ struct FoldIdentityRequant final : OpRewritePattern<arith::FPToSIOp> {
 	}
 };
 
-// Collects the i8 values that `value` is computed from, looking through scalar
-// ops. A subexpression with a non-i8 input contributes its nearest i8 result.
 static bool collectInt8Leaves(
 	Value value, Block *body, llvm::SmallSetVector<Value, 2> &leaves) {
 	Operation *def = value.getDefiningOp();
@@ -140,9 +134,6 @@ static bool collectInt8Leaves(
 	return isInt8;
 }
 
-// Evaluates `value` for the leaf values already in `known`, with the f32
-// arithmetic the target would use. Returns nullopt for an op outside the
-// quantize/dequantize vocabulary or a non-finite intermediate.
 static std::optional<float> evaluateScalar(
 	Value value, llvm::SmallDenseMap<Value, float> &known) {
 	if (auto it = known.find(value); it != known.end())
@@ -192,10 +183,6 @@ static std::optional<float> evaluateScalar(
 	return result;
 }
 
-// Replaces f32 requantization of one or two i8 values with a table of all its
-// results: the shortcut additions of ResNet-50 otherwise spend a division and a
-// rounding per element on the scalar core. Every entry is computed with the same
-// f32 operations, so the result does not change.
 struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
 
@@ -214,13 +201,14 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 		if (!collectInt8Leaves(yielded, body, leaves) || leaves.empty() ||
 			leaves.size() > 2 || leaves.contains(yielded))
 			return failure();
-		// Only divisions make the scalar form slower than two loads.
+		auto module = op->getParentOfType<ModuleOp>();
+		if (!llvm::hasSingleElement(module.getOps<FunctionOpInterface>()))
+			return failure();
 		int64_t entries = leaves.size() == 1 ? 256 : 65536;
 		if (outType.getNumElements() < entries ||
 			llvm::none_of(*body, [](Operation &o) { return isa<arith::DivFOp>(o); }))
 			return failure();
 
-		// The table index is the leaves' bytes, first leaf high.
 		SmallVector<int8_t> table(entries);
 		for (int64_t i = 0; i < entries; ++i) {
 			llvm::SmallDenseMap<Value, float> known;
@@ -233,8 +221,6 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 			table[i] = static_cast<int8_t>(*result);
 		}
 
-		// A dispatch module holds this one function, so nothing else touches it.
-		auto module = op->getParentOfType<ModuleOp>();
 		SymbolTable symbols(module);
 		Location loc = op.getLoc();
 		auto tableType = MemRefType::get({entries}, rewriter.getI8Type());
@@ -270,8 +256,6 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 	}
 };
 
-// Returns the fill that zeroes `out` for `matmul`, if nothing between the two can
-// touch memory. Loading those zeros as D costs a full-width mvin per output.
 static linalg::FillOp findZeroInitializer(linalg::MatmulOp matmul, Value out) {
 	for (Operation *prev = matmul->getPrevNode(); prev;
 		prev = prev->getPrevNode()) {
@@ -300,9 +284,6 @@ static std::optional<int64_t> getBindingOrdinal(Value value, bool &readOnly) {
 	return binding.getBinding().getZExtValue();
 }
 
-// The buffer that receives the matmul's folded i8 store when a software epilogue
-// still has to run. The epilogue's own result buffer works, with no temporary,
-// when it is an i8 buffer of the same shape that no other epilogue input can alias.
 static Value getInPlaceEpilogueBuffer(
 	linalg::GenericOp epilogue, Value acc, MemRefType accType) {
 	Value out = epilogue.getDpsInits()[0];
@@ -1560,8 +1541,7 @@ static LogicalResult makeFoldOperandsAvailable(
   return success();
 }
 
-// Passes `bias` as Gemmini's D operand. A rank-1 bias becomes a one-row view that
-// the hardware replays across every output row.
+// Gemmini replays a one-row D across every output row.
 static Value getBiasOperand(Value bias, bool &repeatingBias, Location loc,
 	PatternRewriter &rewriter) {
 	auto type = cast<MemRefType>(bias.getType());
@@ -1620,7 +1600,6 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 		}
 
 
-		// Look for the fill first: the allocas created below would hide it.
 		linalg::FillOp zeroInitializer = findZeroInitializer(op, out);
 		Location loc = op.getLoc();
 
@@ -2266,10 +2245,6 @@ struct LowerBufferizedLinalgConvToTileConv final
 		auto tyield = dyn_cast<linalg::YieldOp>(tbody.getTerminator());
 		if (!tyield)
 			return failure();
-		// Shape (B) requantizes a second time after the ReLU, but with no scale:
-		// it rounds and clamps an integer already in [0, 127], so it is the
-		// identity and the store's ReLU expresses the whole tail exactly. The
-		// ReLU may also come without that second requantization.
 		if (tops.size() != 9 && tops.size() != 11 && tops.size() != 17)
 			return failure();
 		bool tailRelu = tops.size() != 9;
@@ -2347,7 +2322,6 @@ struct LowerBufferizedLinalgConvToTileConv final
 		// fresh HWC alloca and rewrite the tail to a pure i8 transpose.
 		bool tailIsTranspose = !tailMaps[2].isIdentity();
 
-		// The tail's output view may be created after the convolution.
 		if (failed(makeFoldOperandsAvailable(
 				ValueRange{tail.getDpsInits()[0], tail.getDpsInputs()[biasIdx]},
 				op, rewriter)))
@@ -2702,7 +2676,6 @@ struct GemminiLowerTileToISAPass final
 		if (failed(applyPatternsGreedily(func, std::move(patterns)))) {
 			signalPassFailure();
 		}
-		// After the folds above, which match the unsimplified ReLU tail.
 		RewritePatternSet epiloguePatterns(&getContext());
 		epiloguePatterns.add<FoldIdentityRequant>(&getContext());
 		if (failed(applyPatternsGreedily(func, std::move(epiloguePatterns))))

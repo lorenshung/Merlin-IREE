@@ -1,6 +1,5 @@
 // RUN: iree-opt %s --split-input-file --iree-plugin=gemmini --pass-pipeline='builtin.module(func.func(gemmini-lower-tile-to-isa))' | FileCheck %s
 
-// A raw i32 result needs no zero fill: the matmul overwrites every element.
 // CHECK-LABEL: func.func @raw_output
 //   CHECK-NOT:   linalg.fill
 //       CHECK:   gemmini.tile_matmul
@@ -15,9 +14,6 @@ func.func @raw_output(%a: memref<64x32xi8>, %b: memref<32x48xi8>, %o: memref<64x
 
 #id = affine_map<(d0, d1) -> (d0, d1)>
 
-// A shortcut addition over two i8 values becomes one load from 65536 results.
-// The scales are 0.5 and 0.25 over 0.75: entry 0 is (0, 0), entry 1 is
-// round(0.25 / 0.75) = 0, entry 2 is round(0.5 / 0.75) = 1, entry 3 is 1.
 //       CHECK: memref.global "private" constant @int8_epilogue_table : memref<65536xi8> = dense<"0x00000101
 // CHECK-LABEL: func.func @shortcut
 //       CHECK:   %[[TABLE:.+]] = memref.get_global @int8_epilogue_table
@@ -52,7 +48,6 @@ func.func @shortcut(%a: memref<256x256xi8>, %b: memref<256x256xi8>, %o: memref<2
 
 #id = affine_map<(d0, d1) -> (d0, d1)>
 
-// A scale read at run time cannot be tabulated.
 //   CHECK-NOT: memref.global
 // CHECK-LABEL: func.func @runtime_scale
 //       CHECK:   arith.divf

@@ -7,7 +7,6 @@
 #id = affine_map<(h, w, f) -> (h, w, f)>
 #channel = affine_map<(h, w, f) -> (f)>
 
-// Without a bias and an i8 output there is no hardware convolution to use.
 // CHECK-LABEL: func.func @raw_conv
 //       CHECK:   %[[WINDOWS:.+]] = linalg.generic
 //       CHECK:   tensor.collapse_shape %[[WINDOWS]] {{.*}} : tensor<8x8x3x3x4xi8> into tensor<64x36xi8>
@@ -26,7 +25,6 @@ func.func @raw_conv(%x: tensor<17x17x4xi8>, %w: tensor<3x3x4x16xi8>, %init: tens
   return %0 : tensor<8x8x16xi32>
 }
 
-// A biased convolution that ends in i8 stays whole for the hardware loop.
 // CHECK-LABEL: func.func @native_conv
 //   CHECK-NOT:   linalg.matmul
 //       CHECK:   return
@@ -66,7 +64,6 @@ func.func @batch_matmul(%a: tensor<2x16x32xi8>, %b: tensor<2x32x16xi8>, %init: t
   return %0 : tensor<2x16x16xi32>
 }
 
-// Rocket runs fp32 convolutions, and a matmul reads their filters in order.
 // CHECK-LABEL: func.func @float_patch_embedding
 //       CHECK:   %[[WINDOWS:.+]] = linalg.generic
 //       CHECK:     arith.extf {{.*}} : bf16 to f32

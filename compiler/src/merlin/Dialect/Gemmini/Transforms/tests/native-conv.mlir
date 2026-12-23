@@ -6,8 +6,6 @@
 #id = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
 #bias = affine_map<(d0, d1, d2) -> (d2)>
 
-// A stride-1 convolution with a ReLU tail, stored into a slice of a padded buffer
-// whose view is created after the convolution.
 // CHECK-LABEL: func.func @stride1_relu_into_padded_slice
 // CHECK-NOT: linalg.generic
 // CHECK: gemmini.tile_conv {{.*}}act = 1 : i64{{.*}}strided<[{{.*}}, 640, 16, 1], offset: 656>

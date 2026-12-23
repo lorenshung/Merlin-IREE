@@ -28,7 +28,6 @@ func.func @gather(%a: tensor<58x58x64xi8>) -> tensor<56x56x3x3x64xi8> {
 
 // -----
 
-// Three-byte rows do not split into words.
 // CHECK-LABEL: func.func @pad_rgb
 //   CHECK-NOT:   iree_tensor_ext.bitcast
 func.func @pad_rgb(%a: tensor<8x8x3xi8>) -> tensor<10x10x3xi8> {
@@ -42,8 +41,6 @@ func.func @pad_rgb(%a: tensor<8x8x3xi8>) -> tensor<10x10x3xi8> {
 
 // -----
 
-// A wide constant fp32 weight matrix is stored by output column, so the inner
-// product reads it in order.
 // CHECK-LABEL: func.func @output_layer
 //       CHECK:   %[[W:.+]] = linalg.transpose {{.*}}permutation = [1, 0]
 //       CHECK:   linalg.generic {{.*}}iterator_types = ["parallel", "parallel", "reduction"]
