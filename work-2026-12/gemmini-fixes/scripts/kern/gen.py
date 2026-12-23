@@ -100,7 +100,7 @@ def residual(name, M, K, N, seeds):
     g.case(name, "R", "residual", [(s1, [M, K], "i8"), (s2, [K, N], "i8"), (s3, [M, N], "i8")], [[M, N]], "i8xi8->i8", M * K * N, body, ref)
 
 
-def conv_b(name, H, C, F, stride, relu, seeds):
+def conv_b(name, H, C, F, stride, relu, seeds, bias=True):
     """Native 3x3 convolution, requantized to i8 with an optional ReLU, as a quantized model spells it (batch 1)."""
     s1, s2 = seeds
     O = H // stride
@@ -110,6 +110,8 @@ def conv_b(name, H, C, F, stride, relu, seeds):
     act = """
       %rc = arith.cmpi sgt, %h1, %c0 : i8
       %h2 = arith.select %rc, %h1, %c0 : i8""" if relu else ""
+    ins, maps, arg, add, acc0 = (f"%r, %bias : {T32}, {t([F],'i32')}", f"{I}, affine_map<(n,h,w,c)->(c)>, {I}", ", %b: i32", "%a0 = arith.addi %in, %b : i32", "%a0") if bias \
+        else (f"%r : {T32}", f"{I}, {I}", "", "", "%in")
     body = f"""
   func.func @{name}(%x: {X}, %w: {W}) -> {T8} {{
     %c0 = arith.constant 0 : i8
@@ -129,11 +131,11 @@ def conv_b(name, H, C, F, stride, relu, seeds):
     %r = linalg.conv_2d_nhwc_hwcf {{strides = dense<{stride}> : tensor<2xi64>, dilations = dense<1> : tensor<2xi64>}}
         ins(%p, %w : {P}, {W}) outs(%f : {T32}) -> {T32}
     %qe = tensor.empty() : {T8}
-    %q = linalg.generic {{indexing_maps = [{I}, affine_map<(n,h,w,c)->(c)>, {I}], iterator_types = ["parallel","parallel","parallel","parallel"]}}
-        ins(%r, %bias : {T32}, {t([F],'i32')}) outs(%qe : {T8}) {{
-    ^bb0(%in: i32, %b: i32, %o: i8):
-      %a0 = arith.addi %in, %b : i32
-      %a1 = arith.sitofp %a0 : i32 to f32
+    %q = linalg.generic {{indexing_maps = [{maps}], iterator_types = ["parallel","parallel","parallel","parallel"]}}
+        ins({ins}) outs(%qe : {T8}) {{
+    ^bb0(%in: i32{arg}, %o: i8):
+      {add}
+      %a1 = arith.sitofp {acc0} : i32 to f32
       %b1 = arith.mulf %a1, %si : f32
       %c1 = arith.divf %b1, %so : f32
       %d1 = math.roundeven %c1 : f32
@@ -148,7 +150,7 @@ def conv_b(name, H, C, F, stride, relu, seeds):
     def ref():
         x = np.pad(g.mk(s1, [1, H, H, C], "i8").astype(np.int64), ((0, 0), (1, 1), (1, 1), (0, 0)))[0]
         w = g.mk(s2, [3, 3, C, F], "i8").astype(np.int64)
-        acc = np.zeros((O, O, F), np.int64) + np.array(BIAS[:F])
+        acc = np.zeros((O, O, F), np.int64) + (np.array(BIAS[:F]) if bias else 0)
         for i in range(3):
             for j in range(3):
                 acc += x[i:i + H:stride, j:j + H:stride] @ w[i, j]
@@ -185,6 +187,7 @@ def build():
         conv_b("nconv_28_128_relu_B", 28, 128, 128, 1, True, (933, 934))
         conv_b("nconv_14_256_relu_B", 14, 256, 256, 1, True, (935, 936))
         conv_b("nconv_56_128_s2_relu_B", 56, 128, 128, 2, True, (937, 938))
+        conv_b("nconv_28_128_nobias_B", 28, 128, 128, 1, False, (939, 940), bias=False)
 
 
 g.build_cases = build

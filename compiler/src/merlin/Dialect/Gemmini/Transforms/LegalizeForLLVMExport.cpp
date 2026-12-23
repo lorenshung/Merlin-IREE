@@ -17,6 +17,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <cmath>
 #include <cstdlib>
 
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
@@ -26,19 +27,25 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiDialect.h"
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiOps.h"
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Transforms.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenOps.h"
@@ -84,7 +91,7 @@ scale_t_bits scale_t_to_scale_t_bits(scale_t x) {
 // libgemmini synchronization primitive is the unqualified `fence` instruction
 // (`fence iorw, iorw`). The narrower LLVM fence allowed a CPU epilogue in the
 // same dispatch to read an MVOUT destination before Gemmini completed it.
-void insertFence(Location loc, ConversionPatternRewriter &rewriter) {
+void insertFence(Location loc, OpBuilder &rewriter) {
 	auto asmDialect = LLVM::AsmDialectAttr::get(
 		rewriter.getContext(), LLVM::AsmDialect::AD_ATT);
 	LLVM::InlineAsmOp::create(rewriter, loc,
@@ -600,7 +607,7 @@ struct GemminiComputeAccumulatedLowering
 // base, then add the offset exactly once. Do not walk back separately to the
 // binding.
 static Value getElementAddress(
-	Value memref, Location loc, ConversionPatternRewriter &rewriter) {
+	Value memref, Location loc, OpBuilder &rewriter) {
 	auto metadata = rewriter.create<
 		mlir::iree_compiler::IREE::Codegen::ExtractStridedMetadataOp>(
 		loc, memref);
@@ -3572,6 +3579,576 @@ void mlir::configureGemminiLegalizeForExportTarget(
 }
 
 //===----------------------------------------------------------------------===//
+// Elementwise i8 sums through the accumulator.
+//===----------------------------------------------------------------------===//
+
+namespace mlir::iree_compiler::Gemmini {
+
+static llvm::cl::opt<bool> clRoundResidualOperands(
+	"iree-gemmini-round-residual-operands",
+	llvm::cl::desc("Run rescaled int8 additions on Gemmini, which rounds each "
+				   "operand before adding. Results can differ by a few units in "
+				   "the last place from rounding once."),
+	llvm::cl::init(false));
+
+namespace {
+
+// sum(coeffs[i] * operand[i]) + constant, then rounded and clamped to [lo, hi].
+struct LinearValue {
+	SmallVector<double> coeffs;
+	double constant = 0;
+	double lo = -INFINITY, hi = INFINITY;
+	int64_t inexactOps = 0; // Float ops whose rounding Gemmini does not mirror.
+	bool scaled = false;	// Went through one f32 multiply.
+	bool rounded = false;
+
+	bool isConstant() const {
+		return llvm::all_of(coeffs, [](double c) { return c == 0; });
+	}
+	bool isClamped() const { return lo != -INFINITY || hi != INFINITY; }
+	std::pair<double, double> range() const {
+		double low = constant, high = constant;
+		for (double c : coeffs) {
+			low += std::min(c * -128, c * 127);
+			high += std::max(c * -128, c * 127);
+		}
+		return {std::min(std::max(low, lo), hi), std::min(std::max(high, lo), hi)};
+	}
+};
+
+static std::optional<LinearValue> combine(
+	const LinearValue &a, const LinearValue &b, double sign) {
+	if (a.isClamped() || b.isClamped() || a.rounded || b.rounded)
+		return std::nullopt;
+	LinearValue r = a;
+	for (auto [x, y] : llvm::zip_equal(r.coeffs, b.coeffs))
+		x += sign * y;
+	r.constant += sign * b.constant;
+	r.inexactOps += b.inexactOps + (a.scaled || b.scaled);
+	r.scaled |= b.scaled;
+	return r;
+}
+
+static std::optional<LinearValue> clampValue(
+	const LinearValue &a, const LinearValue &bound, bool isMax) {
+	bool settled = a.rounded || (!a.scaled && !a.inexactOps);
+	if (!bound.isConstant() || !settled)
+		return std::nullopt;
+	LinearValue r = a;
+	auto apply = [&](double x) {
+		return isMax ? std::max(x, bound.constant) : std::min(x, bound.constant);
+	};
+	r.lo = apply(r.lo);
+	r.hi = apply(r.hi);
+	return r;
+}
+
+static std::optional<LinearValue> evaluate(
+	Operation &op, ArrayRef<LinearValue> in, unsigned numOperands) {
+	if (isa<arith::ExtSIOp>(op))
+		return in[0];
+	if (isa<arith::ConstantOp>(op)) {
+		LinearValue r;
+		r.coeffs.assign(numOperands, 0);
+		APInt i;
+		APFloat f(0.0f);
+		if (matchPattern(op.getResult(0), m_ConstantInt(&i)))
+			r.constant = i.getSExtValue();
+		else if (op.getResult(0).getType().isF32() &&
+			matchPattern(op.getResult(0), m_ConstantFloat(&f)))
+			r.constant = f.convertToFloat();
+		else
+			return std::nullopt;
+		return r;
+	}
+	if (isa<arith::SIToFPOp>(op) && op.getResult(0).getType().isF32())
+		return in[0];
+	if (isa<arith::TruncIOp>(op)) {
+		auto [low, high] = in[0].range();
+		int64_t width = op.getResult(0).getType().getIntOrFloatBitWidth();
+		return low >= llvm::minIntN(width) && high <= llvm::maxIntN(width)
+			? std::optional(in[0])
+			: std::nullopt;
+	}
+	if (isa<arith::FPToSIOp>(op)) {
+		auto [low, high] = in[0].range();
+		int64_t width = op.getResult(0).getType().getIntOrFloatBitWidth();
+		return in[0].rounded && low >= llvm::minIntN(width) &&
+				high <= llvm::maxIntN(width)
+			? std::optional(in[0])
+			: std::nullopt;
+	}
+	if (isa<arith::AddIOp>(op))
+		return combine(in[0], in[1], 1);
+	if (isa<arith::SubIOp>(op))
+		return combine(in[0], in[1], -1);
+	if (isa<arith::AddFOp>(op)) {
+		if (in[1].isConstant() && in[1].constant == 0)
+			return in[0];
+		return combine(in[0], in[1], 1);
+	}
+	if (isa<math::RoundEvenOp>(op)) {
+		LinearValue r = in[0];
+		r.rounded = true;
+		return r;
+	}
+	if (isa<arith::MaxSIOp, arith::MaximumFOp>(op))
+		return clampValue(in[0], in[1], /*isMax=*/true);
+	if (isa<arith::MinSIOp, arith::MinimumFOp>(op))
+		return clampValue(in[0], in[1], /*isMax=*/false);
+	if (isa<arith::MulIOp, arith::MulFOp, arith::DivFOp>(op)) {
+		bool divide = isa<arith::DivFOp>(op), isFloat = !isa<arith::MulIOp>(op);
+		unsigned c = !divide && in[0].isConstant() ? 0 : 1;
+		LinearValue r = in[1 - c];
+		if (!in[c].isConstant() || r.isClamped() || r.rounded ||
+			(divide && in[c].constant == 0))
+			return std::nullopt;
+		double k = divide ? 1.0 / in[c].constant : in[c].constant;
+		for (double &x : r.coeffs)
+			x *= k;
+		r.constant *= k;
+		if (isFloat) {
+			bool mirrored = !divide || static_cast<float>(k) == k;
+			r.inexactOps += r.scaled || !mirrored;
+			r.scaled = true;
+		}
+		return r;
+	}
+	return std::nullopt;
+}
+
+} // namespace
+
+// Constants defined outside the body are read on demand.
+static std::optional<LinearValue> getOrEvaluate(
+	Value value, const DenseMap<Value, LinearValue> &values, unsigned numOperands) {
+	auto it = values.find(value);
+	if (it != values.end())
+		return it->second;
+	auto constant = value.getDefiningOp<arith::ConstantOp>();
+	return constant ? evaluate(*constant, {}, numOperands) : std::nullopt;
+}
+
+std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op) {
+	if (op.getNumDpsInits() != 1 || op.hasDynamicShape() ||
+		op.getNumLoops() == 0 || op.getNumLoops() != op.getNumParallelLoops())
+		return std::nullopt;
+	Block &body = *op.getBody();
+	unsigned n = body.getNumArguments();
+	DenseMap<Value, LinearValue> values;
+	for (OpOperand &operand : op->getOpOperands()) {
+		BlockArgument arg = body.getArgument(operand.getOperandNumber());
+		if (arg.use_empty())
+			continue;
+		if (!arg.getType().isInteger(8) ||
+			!op.getMatchingIndexingMap(&operand).isIdentity())
+			return std::nullopt;
+		LinearValue v;
+		v.coeffs.assign(n, 0);
+		v.coeffs[operand.getOperandNumber()] = 1;
+		values[arg] = v;
+	}
+	if (!op.getIndexingMapsArray().back().isIdentity())
+		return std::nullopt;
+
+	DenseMap<Value, arith::CmpIOp> greater;
+	for (Operation &inner : body.without_terminator()) {
+		SmallVector<LinearValue> in;
+		if (auto cmp = dyn_cast<arith::CmpIOp>(inner)) {
+			if (cmp.getPredicate() != arith::CmpIPredicate::sgt)
+				return std::nullopt;
+			greater[cmp.getResult()] = cmp;
+			continue;
+		}
+		std::optional<LinearValue> result;
+		if (auto select = dyn_cast<arith::SelectOp>(inner)) {
+			// a > b ? a : b
+			auto cmp = greater.lookup(select.getCondition());
+			if (!cmp || cmp.getLhs() != select.getTrueValue() ||
+				cmp.getRhs() != select.getFalseValue())
+				return std::nullopt;
+			auto a = getOrEvaluate(cmp.getLhs(), values, n);
+			auto b = getOrEvaluate(cmp.getRhs(), values, n);
+			if (a && b)
+				result = clampValue(*a, *b, /*isMax=*/true);
+		} else {
+			for (Value operand : inner.getOperands()) {
+				auto v = getOrEvaluate(operand, values, n);
+				if (!v)
+					return std::nullopt;
+				in.push_back(*v);
+			}
+			if (inner.getNumResults() != 1)
+				return std::nullopt;
+			result = evaluate(inner, in, n);
+		}
+		if (!result)
+			return std::nullopt;
+		values[inner.getResult(0)] = *result;
+	}
+
+	Value yielded = body.getTerminator()->getOperand(0);
+	auto total = getOrEvaluate(yielded, values, n);
+	if (!total || total->isConstant() || isa<BlockArgument>(yielded))
+		return std::nullopt;
+	Int8Sum plan;
+	plan.widen = yielded.getType().isInteger(32);
+	if (!plan.widen && !yielded.getType().isInteger(8))
+		return std::nullopt;
+
+	// The i8 store saturates and can apply ReLU. The i32 store does neither.
+	double low = total->constant, high = total->constant;
+	for (double c : total->coeffs) {
+		low += std::min(c * -128, c * 127);
+		high += std::max(c * -128, c * 127);
+	}
+	if (plan.widen && ((total->lo > low) || (total->hi < high)))
+		return std::nullopt;
+	if (!plan.widen) {
+		plan.relu = total->lo == 0 && low < 0;
+		if ((total->lo > low && total->lo != 0 && total->lo != -128) ||
+			(total->hi < high && total->hi != 127))
+			return std::nullopt;
+	}
+
+	auto isInteger = [](double c) { return c == std::trunc(c); };
+	SmallVector<int64_t> used;
+	for (auto [i, c] : llvm::enumerate(total->coeffs))
+		if (c != 0)
+			used.push_back(i);
+	bool integral = !total->inexactOps && isInteger(total->constant) &&
+		llvm::all_of(total->coeffs, isInteger);
+	double single = total->coeffs[used.front()];
+	if (used.size() == 1 && !plan.widen && !total->inexactOps &&
+		total->constant == 0 && (integral || total->rounded)) {
+		// Saturating the scaled load and then the store clamps to the same i8.
+		plan.loads.push_back({used.front(), static_cast<float>(single)});
+	} else if (integral) {
+		// Loading -x saturates 128 to 127. This scale adds the missing 1, since
+		// it rounds to 1 for x = -128 and to 0 for every other i8.
+		constexpr float kMinInt8Carry = -0x1.00001p-8f;
+		for (int64_t i : used) {
+			int64_t c = total->coeffs[i], count = std::abs(c);
+			plan.loads.push_back({i, c < 0 ? -1.0f : 1.0f, count});
+			if (c < 0)
+				plan.loads.push_back({i, kMinInt8Carry, count});
+		}
+		plan.constant = total->constant;
+		if (plan.constant != 0)
+			plan.loads.push_back({Int8Sum::kConstant, 1.0f});
+	} else if (clRoundResidualOperands && total->rounded && !plan.widen &&
+		total->constant == 0) {
+		// Keep every load scale at most 1 so that no operand saturates.
+		double largest = 1;
+		for (int64_t i : used)
+			largest = std::max(largest, std::abs(total->coeffs[i]));
+		plan.storeScale = largest;
+		for (int64_t i : used)
+			plan.loads.push_back(
+				{i, static_cast<float>(total->coeffs[i] / largest)});
+	} else {
+		return std::nullopt;
+	}
+	// Each load needs its own configuration slot, of which Gemmini has three.
+	if (plan.loads.size() > 3 || plan.constant < -128 || plan.constant > 127 ||
+		llvm::any_of(plan.loads, [](auto &load) { return load.repeat > 4; }))
+		return std::nullopt;
+	return plan;
+}
+
+bool isStandaloneInt8Sum(linalg::GenericOp op) {
+	return matchInt8Sum(op) &&
+		llvm::none_of(op.getDpsInputs(), [](Value input) {
+			while (Operation *def = input.getDefiningOp()) {
+				if (!isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp>(def))
+					return isa<linalg::LinalgOp>(def);
+				input = def->getOperand(0);
+			}
+			return false;
+		});
+}
+
+namespace {
+
+// Runs `body(offset, size)` over [0, total) in steps of `step`, with one static
+// size for the loop and another for the remainder.
+static void forEachChunk(OpBuilder &b, Location loc, int64_t total, int64_t step,
+	function_ref<void(OpBuilder &, Value, int64_t)> body) {
+	auto index = [&](int64_t v) {
+		return b.create<arith::ConstantIndexOp>(loc, v).getResult();
+	};
+	int64_t whole = total / step * step;
+	if (whole == step) {
+		body(b, index(0), step);
+	} else if (whole > 0) {
+		auto loop =
+			b.create<scf::ForOp>(loc, index(0), index(whole), index(step));
+		OpBuilder inner = OpBuilder::atBlockTerminator(loop.getBody());
+		body(inner, loop.getInductionVar(), step);
+	}
+	if (whole < total)
+		body(b, index(whole), total - whole);
+}
+
+struct Int8SumEmitter {
+	Location loc;
+	const Int8Sum &plan;
+	int64_t dim, addrLen, accRows;
+
+	struct Buffer {
+		Value address; // i64
+		SmallVector<int64_t> strides; // Elements, one per loop.
+		int64_t rowStride = 0;
+		int64_t bytes = 1;
+	};
+
+	LogicalResult emit(OpBuilder &b, linalg::GenericOp op);
+
+  private:
+	int64_t blocks() const {
+		return plan.widen ? 1 : std::max<int64_t>(1, std::min<int64_t>(4, MAX_BYTES / dim));
+	}
+	Value constant(OpBuilder &b, uint64_t v) {
+		return b.create<arith::ConstantOp>(
+			loc, b.getI64IntegerAttr(static_cast<int64_t>(v)));
+	}
+	Value advance(OpBuilder &b, Value address, Value index, int64_t bytes) {
+		if (bytes == 0)
+			return address;
+		Value i = b.create<arith::IndexCastOp>(loc, b.getI64Type(), index);
+		return b.create<arith::AddIOp>(
+			loc, address, b.create<arith::MulIOp>(loc, i, constant(b, bytes)));
+	}
+	uint64_t local(uint64_t rows, uint64_t cols, uint32_t address) {
+		return rows << (addrLen + 16) | cols << addrLen | address;
+	}
+	void configure(OpBuilder &b, ArrayRef<Buffer> buffers);
+	void emitPanel(
+		OpBuilder &b, ArrayRef<Buffer> buffers, int64_t rows, int64_t cols);
+};
+
+// `buffers` holds one entry per load, then the output.
+void Int8SumEmitter::configure(OpBuilder &b, ArrayRef<Buffer> buffers) {
+	const Buffer &out = buffers.back();
+	b.create<ConfigIntrOp>(loc,
+		constant(b, (uint64_t)(plan.relu ? RELU : NO_ACTIVATION) << 2 | CONFIG_ST),
+		constant(b,
+			(uint64_t)acc_scale_t_to_acc_scale_t_bits(plan.storeScale) << 32 |
+				(uint32_t)(out.rowStride * out.bytes)));
+	for (auto [id, load] : llvm::enumerate(plan.loads))
+		b.create<ConfigIntrOp>(loc,
+			constant(b,
+				(uint64_t)scale_t_to_scale_t_bits(load.scale) << 32 |
+					(uint64_t)dim << 16 | 1 << 8 | id << 3 |
+					/*shrunk=*/1 << 2 | CONFIG_LD),
+			constant(b, buffers[id].rowStride));
+}
+
+void Int8SumEmitter::emitPanel(
+	OpBuilder &b, ArrayRef<Buffer> buffers, int64_t rows, int64_t cols) {
+	constexpr uint32_t kAccumulator = 1u << 31, kAdd = 1u << 30, kFull = 1u << 29;
+	int64_t blockRows = blocks() * dim;
+	int64_t loadCount = 0;
+	for (const Int8Sum::Load &load : plan.loads)
+		loadCount += load.repeat;
+	// Gemmini may finish a later load first, even when both write the same
+	// accumulator rows. A fence separates the overwriting loads from the
+	// accumulating ones, so use the whole accumulator per fence.
+	bool ordered = loadCount > 1;
+	int64_t slots = ordered ? accRows / blockRows
+							: std::min<int64_t>(4, accRows / 2 / blockRows);
+	int64_t unroll = std::max<int64_t>(1, std::min<int64_t>(16, slots));
+	forEachChunk(b, loc, cols, blockRows, [&](OpBuilder &b, Value c, int64_t w) {
+		SmallVector<Value> columns;
+		for (const Buffer &buffer : buffers)
+			columns.push_back(advance(b, buffer.address, c,
+				buffer.strides.empty() ? 0 : buffer.bytes));
+		forEachChunk(b, loc, rows, unroll * dim,
+			[&](OpBuilder &b, Value r, int64_t h) {
+				SmallVector<Value> base;
+				for (auto [buffer, column] : llvm::zip_equal(buffers, columns))
+					base.push_back(
+						advance(b, column, r, buffer.rowStride * buffer.bytes));
+				auto forEachSlot = [&](auto body) {
+					for (int64_t u = 0; u < h; u += dim) {
+						auto at = [&](unsigned i) -> Value {
+							int64_t skip =
+								u * buffers[i].rowStride * buffers[i].bytes;
+							return skip == 0
+								? base[i]
+								: b.create<arith::AddIOp>(
+									  loc, base[i], constant(b, skip));
+						};
+						body(at, std::min(dim, h - u),
+							kAccumulator | (uint32_t)(u * blocks()));
+					}
+				};
+				auto load = [&](unsigned id, Value address, Value target) {
+					if (id == 0)
+						b.create<MvinIntrOp>(loc, address, target);
+					else if (id == 1)
+						b.create<Mvin2IntrOp>(loc, address, target);
+					else
+						b.create<Mvin3IntrOp>(loc, address, target);
+				};
+				forEachSlot([&](auto at, int64_t height, uint32_t slot) {
+					load(0, at(0), constant(b, local(height, w, slot)));
+				});
+				if (ordered)
+					insertFence(loc, b);
+				forEachSlot([&](auto at, int64_t height, uint32_t slot) {
+					for (auto [id, entry] : llvm::enumerate(plan.loads)) {
+						int64_t repeat = entry.repeat - (id == 0 ? 1 : 0);
+						if (repeat == 0)
+							continue;
+						Value address = at(id);
+						Value target =
+							constant(b, local(height, w, slot | kAdd));
+						for (int64_t k = 0; k < repeat; ++k)
+							load(id, address, target);
+					}
+					b.create<MvoutIntrOp>(loc, at(buffers.size() - 1),
+						constant(b,
+							local(height, w, plan.widen ? slot | kFull : slot)));
+				});
+			});
+	});
+}
+
+LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
+	SmallVector<int64_t> shape;
+	SmallVector<unsigned> loops;
+	for (auto [i, size] : llvm::enumerate(op.getStaticLoopRanges()))
+		if (size != 1) {
+			shape.push_back(size);
+			loops.push_back(i);
+		}
+	if (shape.empty()) {
+		shape.push_back(1);
+		loops.push_back(0);
+	}
+
+	SmallVector<Buffer> buffers;
+	auto addBuffer = [&](Value memref) -> LogicalResult {
+		auto type = dyn_cast<MemRefType>(memref.getType());
+		SmallVector<int64_t> strides;
+		int64_t offset;
+		if (!type || failed(type.getStridesAndOffset(strides, offset)))
+			return failure();
+		Buffer buffer;
+		buffer.bytes = type.getElementTypeBitWidth() / 8;
+		for (unsigned loop : loops) {
+			if (ShapedType::isDynamic(strides[loop]))
+				return failure();
+			buffer.strides.push_back(strides[loop]);
+		}
+		if (shape.back() != 1 && buffer.strides.back() != 1)
+			return failure();
+		buffer.address = memref;
+		buffers.push_back(buffer);
+		return success();
+	};
+	for (const Int8Sum::Load &load : plan.loads) {
+		if (load.operand == Int8Sum::kConstant)
+			buffers.emplace_back();
+		else if (failed(addBuffer(op->getOperand(load.operand))))
+			return failure();
+	}
+	if (failed(addBuffer(op.getDpsInits()[0])))
+		return failure();
+
+	for (auto [i, buffer] : llvm::enumerate(buffers)) {
+		if (!buffer.address) {
+			auto type = MemRefType::get({blocks() * dim}, b.getI8Type());
+			buffer.address = b.create<memref::AllocaOp>(loc, type);
+			Value fill = b.create<arith::ConstantOp>(
+				loc, b.getI8IntegerAttr(static_cast<int8_t>(plan.constant)));
+			auto index = [&](int64_t v) {
+				return b.create<arith::ConstantIndexOp>(loc, v).getResult();
+			};
+			auto loop = b.create<scf::ForOp>(
+				loc, index(0), index(type.getDimSize(0)), index(1));
+			OpBuilder inner = OpBuilder::atBlockTerminator(loop.getBody());
+			inner.create<memref::StoreOp>(
+				loc, fill, buffer.address, loop.getInductionVar());
+		}
+		// The DMA does not mask bit 63, which the pointer lowering can set.
+		buffer.address = b.create<arith::AndIOp>(loc,
+			getElementAddress(buffer.address, loc, b),
+			constant(b, 0x7FFFFFFFFFFFFFFFULL));
+	}
+
+	// Merge trailing loops that are contiguous in every buffer.
+	int64_t cols = shape.pop_back_val();
+	auto contiguous = [&](const Buffer &buffer) {
+		return buffer.strides.empty() ||
+			buffer.strides[shape.size() - 1] == cols;
+	};
+	while (!shape.empty() && llvm::all_of(buffers, contiguous))
+		cols *= shape.pop_back_val();
+
+	insertFence(loc, b);
+	if (shape.empty()) {
+		int64_t width = blocks() * dim, whole = cols / width * width;
+		for (Buffer &buffer : buffers)
+			buffer.rowStride = buffer.strides.empty() ? 0 : width;
+		configure(b, buffers);
+		if (whole)
+			emitPanel(b, buffers, whole / width, width);
+		if (whole < cols) {
+			Value skip = b.create<arith::ConstantIndexOp>(loc, whole);
+			for (Buffer &buffer : buffers)
+				buffer.address = advance(b, buffer.address, skip,
+					buffer.strides.empty() ? 0 : buffer.bytes);
+			emitPanel(b, buffers, 1, cols - whole);
+		}
+	} else {
+		int64_t rows = shape.pop_back_val();
+		for (Buffer &buffer : buffers)
+			buffer.rowStride =
+				buffer.strides.empty() ? 0 : buffer.strides[shape.size()];
+		configure(b, buffers);
+		OpBuilder inner = b;
+		for (auto [i, size] : llvm::enumerate(shape)) {
+			auto index = [&](int64_t v) {
+				return inner.create<arith::ConstantIndexOp>(loc, v).getResult();
+			};
+			auto loop = inner.create<scf::ForOp>(
+				loc, index(0), index(size), index(1));
+			inner = OpBuilder::atBlockTerminator(loop.getBody());
+			for (Buffer &buffer : buffers)
+				buffer.address =
+					advance(inner, buffer.address, loop.getInductionVar(),
+						buffer.strides.empty() ? 0
+											   : buffer.strides[i] * buffer.bytes);
+		}
+		emitPanel(inner, buffers, rows, cols);
+	}
+	insertFence(loc, b);
+	return success();
+}
+
+static void lowerInt8Sums(
+	FunctionOpInterface func, int64_t dim, int64_t addrLen, int64_t accRows) {
+	SmallVector<linalg::GenericOp> generics;
+	func.walk([&](linalg::GenericOp op) {
+		if (op.hasPureBufferSemantics())
+			generics.push_back(op);
+	});
+	for (linalg::GenericOp op : generics) {
+		std::optional<Int8Sum> plan = matchInt8Sum(op);
+		OpBuilder builder(op);
+		if (plan &&
+			succeeded(Int8SumEmitter{op.getLoc(), *plan, dim, addrLen, accRows}
+						  .emit(builder, op)))
+			op.erase();
+	}
+}
+
+} // namespace
+} // namespace mlir::iree_compiler::Gemmini
+
+//===----------------------------------------------------------------------===//
 // Pass wrapper exposing the populate/configure helpers above as a plain
 // FunctionOpInterface pass so it can be plugged into the Gemmini compiler
 // pipeline alongside the recovery passes.
@@ -3654,6 +4231,9 @@ struct GemminiLegalizeForLLVMExportPass final
 			this->accRows.getValue(), this->bankRows.getValue(), sizeOfElemT,
 			sizeOfAccT, this->mxFormat.getValue(), clampSingleBlockMvin,
 			useLoopWs, dispatchDebug);
+
+		lowerInt8Sums(func, this->dim.getValue(), this->addrLen.getValue(),
+			this->accRows.getValue());
 
 		LLVMConversionTarget target(*ctx);
 		configureGemminiLegalizeForExportTarget(target);

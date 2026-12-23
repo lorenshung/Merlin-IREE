@@ -28,6 +28,7 @@
 
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
+#include <numeric>
 #include <optional>
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -1523,6 +1524,237 @@ struct SplitBatchMatmulPattern final
 	}
 };
 
+// Computes an int8 windowed or full sum as a matmul with a constant matrix that
+// counts how often each input element contributes to each output element.
+// Dimensions that are not summed over must be all leading or all trailing.
+struct SumToMatmulPattern final : OpInterfaceRewritePattern<linalg::LinalgOp> {
+	using OpInterfaceRewritePattern::OpInterfaceRewritePattern;
+
+	static constexpr int64_t kMaxCountedIterations = 1 << 24;
+
+	// Rough cycles for an MxK by KxN product on a 16x16 array: each block of
+	// weights takes 16 cycles to load and at least 16 to use, and the operands
+	// arrive at 16 bytes per cycle.
+	static int64_t matmulCycles(int64_t m, int64_t k, int64_t n) {
+		int64_t weightBlocks = llvm::divideCeil(k, 16) * llvm::divideCeil(n, 16);
+		return weightBlocks * (16 + llvm::alignTo(m, 16)) + (m * k + k * n) / 16;
+	}
+	static constexpr int64_t kScalarCyclesPerElement = 4;
+
+	static bool isSumBody(linalg::LinalgOp op) {
+		Block &body = *op.getBlock();
+		auto add =
+			body.getTerminator()->getOperand(0).getDefiningOp<arith::AddIOp>();
+		if (!add)
+			return false;
+		BlockArgument total = body.getArguments().back();
+		Value other = add.getLhs() == total ? add.getRhs()
+			: add.getRhs() == total			? add.getLhs()
+											: Value();
+		auto extend = other ? other.getDefiningOp<arith::ExtSIOp>() : nullptr;
+		return extend && extend.getIn() == body.getArgument(0) &&
+			llvm::all_of(body.getArguments().drop_front().drop_back(),
+				[](BlockArgument arg) { return arg.use_empty(); });
+	}
+
+	LogicalResult matchAndRewrite(
+		linalg::LinalgOp op, PatternRewriter &rewriter) const override {
+		if (!op.hasPureTensorSemantics() || op.hasDynamicShape() ||
+			op.getNumDpsInputs() == 0 || op.getNumDpsInits() != 1 ||
+			op.getNumReductionLoops() == 0)
+			return failure();
+		Value input = op.getDpsInputs()[0], init = op.getDpsInits()[0];
+		auto inType = dyn_cast<RankedTensorType>(input.getType());
+		auto outType = cast<RankedTensorType>(init.getType());
+		if (!inType || !inType.getElementType().isInteger(8) ||
+			!outType.getElementType().isInteger(32) || !isSumBody(op))
+			return failure();
+		AffineMap inMap = op.getMatchingIndexingMap(op.getDpsInputOperand(0));
+		AffineMap outMap = op.getMatchingIndexingMap(op.getDpsInitOperand(0));
+		SmallVector<int64_t> ranges = op.getStaticLoopRanges();
+		if (!outMap.isProjectedPermutation())
+			return failure();
+
+		// A kept loop indexes one input and one output dimension on its own.
+		auto keptLoop = [&](AffineExpr in, int64_t size, AffineExpr out) {
+			auto loop = dyn_cast<AffineDimExpr>(in);
+			return loop && in == out && size == ranges[loop.getPosition()] &&
+				llvm::count_if(inMap.getResults(), [&](AffineExpr e) {
+					return e.isFunctionOfDim(loop.getPosition());
+				}) == 1;
+		};
+		// Counts the leading or trailing dimensions that hold the kept loops,
+		// stepping over unit dimensions.
+		ArrayRef<int64_t> inShape = inType.getShape(), outShape = outType.getShape();
+		auto matchKept = [&](bool leading, SmallVector<unsigned> &loops) {
+			int64_t in = 0, out = 0, inRank = inShape.size(), outRank = outShape.size();
+			auto at = [&](int64_t i, int64_t rank) {
+				return leading ? i : rank - 1 - i;
+			};
+			while (true) {
+				while (in < inRank && inShape[at(in, inRank)] == 1)
+					++in;
+				while (out < outRank && outShape[at(out, outRank)] == 1)
+					++out;
+				if (in == inRank || out == outRank)
+					break;
+				unsigned i = at(in, inRank), o = at(out, outRank);
+				if (!keptLoop(inMap.getResult(i), inShape[i], outMap.getResult(o)))
+					break;
+				loops.push_back(cast<AffineDimExpr>(inMap.getResult(i)).getPosition());
+				++in, ++out;
+			}
+			return std::make_pair(in, out);
+		};
+		auto extent = [&](ArrayRef<unsigned> loops) {
+			int64_t size = 1;
+			for (unsigned loop : loops)
+				size *= ranges[loop];
+			return size;
+		};
+		SmallVector<unsigned> leadingLoops, trailingLoops;
+		auto leading = matchKept(true, leadingLoops);
+		auto trailing = matchKept(false, trailingLoops);
+		bool keptFirst = extent(leadingLoops) >= extent(trailingLoops);
+		ArrayRef<unsigned> kept = keptFirst ? leadingLoops : trailingLoops;
+		int64_t inSplit = keptFirst ? leading.first : inShape.size() - trailing.first;
+		int64_t outSplit =
+			keptFirst ? leading.second : outShape.size() - trailing.second;
+
+		auto product = [](ArrayRef<int64_t> v) {
+			return std::accumulate(
+				v.begin(), v.end(), int64_t{1}, std::multiplies<>());
+		};
+		int64_t inHead = product(inShape.take_front(inSplit));
+		int64_t inTail = product(inShape.drop_front(inSplit));
+		int64_t outHead = product(outShape.take_front(outSplit));
+		int64_t outTail = product(outShape.drop_front(outSplit));
+		int64_t keep = keptFirst ? inHead : inTail;
+		int64_t from = keptFirst ? inTail : inHead;
+		int64_t to = keptFirst ? outTail : outHead;
+
+		SmallVector<int64_t> counted = ranges;
+		for (unsigned loop : kept)
+			counted[loop] = 1;
+		int64_t iterations = product(counted);
+		int64_t cycles = keptFirst ? matmulCycles(keep, from, to)
+								   : matmulCycles(to, from, keep);
+		if (iterations > kMaxCountedIterations ||
+			cycles > iterations * keep * kScalarCyclesPerElement)
+			return failure();
+
+		// counts is to x from, or its transpose when the kept side leads.
+		SmallVector<int8_t> counts(from * to, 0);
+		SmallVector<int64_t> loops(ranges.size(), 0);
+		auto linearize = [](ArrayRef<int64_t> index, ArrayRef<int64_t> shape) {
+			int64_t flat = 0;
+			for (auto [i, size] : llvm::zip_equal(index, shape))
+				flat = flat * size + i;
+			return flat;
+		};
+		for (int64_t n = 0; n < iterations; ++n) {
+			for (int64_t rest = n, i = ranges.size() - 1; i >= 0; --i) {
+				loops[i] = rest % counted[i];
+				rest /= counted[i];
+			}
+			// Kept loops are 0, so the split-off dimensions contribute nothing.
+			int64_t r = linearize(inMap.compose(loops), inShape);
+			int64_t o = linearize(outMap.compose(loops), outShape);
+			if (!keptFirst) {
+				r /= inTail;
+				o /= outTail;
+			}
+			int8_t &count = counts[keptFirst ? r * to + o : o * from + r];
+			if (count == 127)
+				return failure();
+			++count;
+		}
+
+		Location loc = op.getLoc();
+		Type i8 = inType.getElementType();
+		auto flatten = [&](Value value, int64_t rows, int64_t cols) -> Value {
+			auto type = cast<RankedTensorType>(value.getType());
+			auto flat = RankedTensorType::get({rows * cols}, type.getElementType());
+			if (type.getRank() != 1) {
+				SmallVector<ReassociationIndices> all;
+				if (type.getRank() > 0)
+					all.push_back(llvm::to_vector(llvm::seq<int64_t>(type.getRank())));
+				value = type.getRank() == 0
+					? rewriter.create<tensor::ExpandShapeOp>(loc, flat, value, all)
+						  .getResult()
+					: rewriter.create<tensor::CollapseShapeOp>(loc, flat, value, all)
+						  .getResult();
+			}
+			return rewriter.create<tensor::ExpandShapeOp>(loc,
+				RankedTensorType::get({rows, cols}, type.getElementType()), value,
+				ArrayRef<ReassociationIndices>{{0, 1}});
+		};
+		auto countsType = RankedTensorType::get(
+			keptFirst ? ArrayRef<int64_t>{from, to} : ArrayRef<int64_t>{to, from},
+			i8);
+		Value matrix = rewriter.create<arith::ConstantOp>(
+			loc, DenseElementsAttr::get(countsType, ArrayRef<int8_t>(counts)));
+		Value data = keptFirst ? flatten(input, keep, from)
+							   : flatten(input, from, keep);
+		Value start = keptFirst ? flatten(init, keep, to) : flatten(init, to, keep);
+		Value sums = rewriter
+						 .create<linalg::MatmulOp>(loc, start.getType(),
+							 keptFirst ? ValueRange{data, matrix}
+									   : ValueRange{matrix, data},
+							 start)
+						 ->getResult(0);
+
+		auto flat = RankedTensorType::get({keep * to}, outType.getElementType());
+		Value result = rewriter.create<tensor::CollapseShapeOp>(
+			loc, flat, sums, ArrayRef<ReassociationIndices>{{0, 1}});
+		if (outType.getRank() != 1) {
+			SmallVector<ReassociationIndices> all;
+			if (outType.getRank() > 0)
+				all.push_back(
+					llvm::to_vector(llvm::seq<int64_t>(outType.getRank())));
+			result = outType.getRank() == 0
+				? rewriter.create<tensor::CollapseShapeOp>(loc, outType, result, all)
+					  .getResult()
+				: rewriter.create<tensor::ExpandShapeOp>(loc, outType, result, all)
+					  .getResult();
+		}
+		rewriter.replaceOp(op, result);
+		return success();
+	}
+};
+
+// Flattens an elementwise sum that will run on Gemmini. IREE would otherwise
+// collapse its loops later and drop the compilation info attached to it.
+struct FlattenInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp op, PatternRewriter &rewriter) const override {
+		if (!op.hasPureTensorSemantics() || op.getNumLoops() < 2 ||
+			!llvm::all_of(op.getIndexingMapsArray(),
+				[](AffineMap map) { return map.isIdentity(); }) ||
+			!isStandaloneInt8Sum(op))
+			return failure();
+		Location loc = op.getLoc();
+		SmallVector<ReassociationIndices> all{
+			llvm::to_vector(llvm::seq<int64_t>(op.getNumLoops()))};
+		SmallVector<Value> flat;
+		for (Value operand : op->getOperands())
+			flat.push_back(
+				rewriter.create<tensor::CollapseShapeOp>(loc, operand, all));
+		SmallVector<AffineMap> maps(
+			flat.size(), rewriter.getMultiDimIdentityMap(1));
+		auto sum = rewriter.create<linalg::GenericOp>(loc, flat.back().getType(),
+			ArrayRef(flat).drop_back(), flat.back(), maps,
+			ArrayRef{utils::IteratorType::parallel});
+		rewriter.inlineRegionBefore(
+			op.getRegion(), sum.getRegion(), sum.getRegion().begin());
+		rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(
+			op, op->getResult(0).getType(), sum.getResult(0), all);
+		return success();
+	}
+};
+
 // Folds truncf(constant) with the rounding the op itself performs. The upstream
 // folder declines when the conversion is inexact, which leaves f64 quantization
 // scales in the IR and hides every requantization from the matmul store fold.
@@ -1559,6 +1791,7 @@ struct GemminiPreprocessPass final
 		patterns.add<FoldInexactTruncFConstant,
 			FlattenPointwiseConvToMatmulPattern,
 			GatherConvWindowsToMatmulPattern, SplitBatchMatmulPattern,
+			SumToMatmulPattern, FlattenInt8SumPattern,
 			ConvertDequantMaxPoolQuantPattern,
 			FoldF32BiasQDQIntoI32MatmulPattern,
 			SinkExpandPastI32QDQPattern,

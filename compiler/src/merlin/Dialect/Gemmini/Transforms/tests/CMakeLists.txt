@@ -11,6 +11,8 @@ iree_lit_test_suite(
   "conv-output-row-pitch.mlir"
   "preprocess-conv-batch-matmul.mlir"
   "preprocess-pointwise-conv.mlir"
+  "preprocess-sum.mlir"
+  "int8-sum.mlir"
   "convert-to-gemmini.mlir"
   "fp8-no-convert.mlir"
   "fuse-matmul-rescale.mlir"

@@ -6,6 +6,7 @@ IN=$1; OUT=$2; shift 2
 PREC=${PREC---iree-opt-numeric-precision-reduction=false --iree-llvmcpu-reassociate-fp-reductions=false --iree-llvmcpu-skip-intermediate-roundings=false --iree-input-demote-f64-to-f32=false}
 IREEC=${IREEC:-$W/cbuild/tools/iree-compile}
 [ "$IREEC" = "$W/cbuild/tools/iree-compile" ] && export LD_LIBRARY_PATH=$W/cbuild/lib
+[ -n "${IREELIB:-}" ] && export LD_LIBRARY_PATH=$IREELIB  # env.sh points at October's library
 exec nice -n 10 "$IREEC" "$IN" \
   --iree-hal-target-device=local --iree-hal-local-target-device-backends=llvm-cpu --iree-execution-model=async-internal \
   --iree-opt-data-tiling=false --iree-dispatch-creation-data-tiling=false \

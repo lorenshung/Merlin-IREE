@@ -349,6 +349,12 @@ struct GemminiAttachCompilationInfoPass final
 				return;
 			}
 			if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
+				if (isStandaloneInt8Sum(generic)) {
+					setCompilationInfo(op,
+						buildCompilationInfo(
+							&getContext(), pipelineString, /*dim=*/0));
+					return;
+				}
 				// Matmul-shaped generic (M×K · K×N).
 				if (generic.getNumDpsInputs() >= 2 &&
 					generic.getNumDpsInits() == 1 &&

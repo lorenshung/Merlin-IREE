@@ -1,0 +1,207 @@
+Script started on 2026-12-23 00:53:22-08:00 [COMMAND="stty intr ^] &&  ./FireSim-xilinx_alveo_u250 +permissive   +macaddr0=00:12:6D:00:00:02 +niclog0=niclog0  +trace-select=1 +trace-start=0 +trace-end=-1 +trace-output-format=0 +dwarf-file-name=iree-kernels0-iree-kernels.elf-dwarf +autocounter-readrate=0 +autocounter-filename-base=AUTOCOUNTERFILE  +print-start=0 +print-end=-1 +linklatency0=6405 +netbw0=200 +shmemportname0=default  +domain=0x0000 +bus=0x42 +device=0x00 +function=0x0 +bar=0x0 +pci-vendor=0x10ee +pci-device=0x903f +permissive-off +prog0=iree-kernels0-iree-kernels.elf   && stty intr ^c" TERM="screen" TTY="/dev/pts/3" COLUMNS="80" LINES="24"]
++domain found: 0x0000
++bus found: 0x42
++device found: 0x00
++function found: 0x0
++bar found: 0x0
+Using: 0000:42:00.0, BAR ID: 0, PCI Vendor ID: 0x10ee, PCI Device ID: 0x903f
+Opening /sys/bus/pci/devices/0000:42:00.0/vendor
+Opening /sys/bus/pci/devices/0000:42:00.0/device
+examining xdma/.
+examining xdma/..
+examining xdma/xdma0_h2c_0
+Using xdma write queue: /dev/xdma0_h2c_0
+Using xdma read queue: /dev/xdma0_c2h_0
+widget_registry_t::add_widget(StreamEngine)
+cpu2fpga: 0, fpga2cpu: 1
+UART0 is here (stdin/stdout).
+TraceRV 0: Tracing disabled, since +tracefile was not provided.
+command line for program 0. argc=24:
++permissive +macaddr0=00:12:6D:00:00:02 +niclog0=niclog0 +trace-select=1 +trace-start=0 +trace-end=-1 +trace-output-format=0 +dwarf-file-name=iree-kernels0-iree-kernels.elf-dwarf +autocounter-readrate=0 +autocounter-filename-base=AUTOCOUNTERFILE +print-start=0 +print-end=-1 +linklatency0=6405 +netbw0=200 +shmemportname0=default +domain=0x0000 +bus=0x42 +device=0x00 +function=0x0 +bar=0x0 +pci-vendor=0x10ee +pci-device=0x903f +permissive-off iree-kernels0-iree-kernels.elf 
+FireSim fingerprint: 0x46697265
+TracerV: Trigger enabled from 0 to 18446744073709551615 cycles
+Commencing simulation.
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+KPROF_BEGIN cases=32 warm=2 vmfb=892958
+CASE_BEGIN sm_add
+CASE sm_add 0 73908 29666
+CASE sm_add 1 47568 29650
+CASE sm_add 2 44137 29650
+CHECK sm_add 0 18446744073709442953
+CASE_BEGIN sm_sub
+CASE sm_sub 0 46947 29675
+CASE sm_sub 1 44650 29658
+CASE sm_sub 2 42728 29658
+CHECK sm_sub 0 243
+CASE_BEGIN sm_neg
+CASE sm_neg 0 39165 25059
+CASE sm_neg 1 37960 25042
+CASE sm_neg 2 36748 25042
+CHECK sm_neg 0 5785
+CASE_BEGIN sm_relu
+CASE sm_relu 0 39020 25058
+CASE sm_relu 1 37390 25041
+CASE sm_relu 2 36857 25041
+CHECK sm_relu 0 1202210
+CASE_BEGIN sm_half
+CASE sm_half 0 38616 25059
+CASE sm_half 1 37541 25042
+CASE sm_half 2 36899 25042
+CHECK sm_half 0 18446744073709482551
+CASE_BEGIN sm_addc_i32
+CASE sm_addc_i32 0 39440 25402
+CASE sm_addc_i32 1 38620 25385
+CASE sm_addc_i32 2 38263 25385
+CHECK sm_addc_i32 0 18446744073709541695
+CASE_BEGIN sm_mulc_i32
+CASE sm_mulc_i32 0 40558 25347
+CASE sm_mulc_i32 1 38540 25330
+CASE sm_mulc_i32 2 38076 25330
+CHECK sm_mulc_i32 0 492004
+CASE_BEGIN sm_neg_i32
+CASE sm_neg_i32 0 40277 25351
+CASE sm_neg_i32 1 38767 25334
+CASE sm_neg_i32 2 37926 25334
+CHECK sm_neg_i32 0 103940
+CASE_BEGIN sm_sub_i32
+CASE sm_sub_i32 0 45507 29958
+CASE sm_sub_i32 1 44491 29941
+CASE sm_sub_i32 2 43444 29941
+CHECK sm_sub_i32 0 18446744073709257766
+CASE_BEGIN sm_widen_i32
+CASE sm_widen_i32 0 39325 25341
+CASE sm_widen_i32 1 38094 25324
+CASE sm_widen_i32 2 37659 25324
+CHECK sm_widen_i32 0 18446744073709527039
+CASE_BEGIN odd_add
+CASE odd_add 0 45266 29639
+CASE odd_add 1 43511 29622
+CASE odd_add 2 42800 29622
+CHECK odd_add 0 18446744073709491684
+CASE_BEGIN odd_sub
+CASE odd_sub 0 44935 29648
+CASE odd_sub 1 43452 29631
+CASE odd_sub 2 43136 29631
+CHECK odd_sub 0 464524
+CASE_BEGIN odd_addc_i32
+CASE odd_addc_i32 0 40001 25466
+CASE odd_addc_i32 1 38260 25449
+CASE odd_addc_i32 2 38095 25449
+CHECK odd_addc_i32 0 11679
+CASE_BEGIN lg_add
+CASE lg_add 0 1452241 239405
+CASE lg_add 1 1393362 239526
+CASE lg_add 2 1393306 239526
+CHECK lg_add 0 18446744053212363110
+CASE_BEGIN lg_sub
+CASE lg_sub 0 1667806 240244
+CASE lg_sub 1 1612234 240367
+CASE lg_sub 2 1607911 240367
+CHECK lg_sub 0 18446744071711231908
+CASE_BEGIN lg_neg
+CASE lg_neg 0 1313333 229918
+CASE lg_neg 1 1230051 230041
+CASE lg_neg 2 1227249 230041
+CHECK lg_neg 0 13701871669
+CASE_BEGIN lg_relu
+CASE lg_relu 0 1293904 229919
+CASE lg_relu 1 1209838 230042
+CASE lg_relu 2 1206434 230042
+CHECK lg_relu 0 819780575180
+CASE_BEGIN lg_half
+CASE lg_half 0 1312263 229918
+CASE lg_half 1 1227152 230041
+CASE lg_half 2 1228034 230041
+CHECK lg_half 0 18446744065942759182
+CASE_BEGIN lg_addc_i32
+CASE lg_addc_i32 0 4689135 852789
+CASE lg_addc_i32 1 4655524 852910
+CASE lg_addc_i32 2 4652866 852910
+CHECK lg_addc_i32 0 65292506255
+CASE_BEGIN lg_mulc_i32
+CASE lg_mulc_i32 0 4716162 855109
+CASE lg_mulc_i32 1 4681589 855232
+CASE lg_mulc_i32 2 4680965 855232
+CHECK lg_mulc_i32 0 18446744045062074750
+CASE_BEGIN lg_neg_i32
+CASE lg_neg_i32 0 4778982 855113
+CASE lg_neg_i32 1 4746445 855236
+CASE lg_neg_i32 2 4743390 855236
+CHECK lg_neg_i32 0 13638982228
+CASE_BEGIN lg_sub_i32
+CASE lg_sub_i32 0 4935369 867279
+CASE lg_sub_i32 1 4902285 867402
+CASE lg_sub_i32 2 4903655 867402
+CHECK lg_sub_i32 0 4492469329
+CASE_BEGIN lg_widen_i32
+CASE lg_widen_i32 0 4623089 843092
+CASE lg_widen_i32 1 4588665 843215
+CASE lg_widen_i32 2 4588453 843215
+CHECK lg_widen_i32 0 18446744061779023547
+CASE_BEGIN sm_sum0
+CASE sm_sum0 0 69418 25084
+CASE sm_sum0 1 42735 25067
+CASE sm_sum0 2 39037 25067
+CHECK sm_sum0 0 5767
+CASE_BEGIN sm_sum1
+CASE sm_sum1 0 41210 25084
+CASE sm_sum1 1 38460 25067
+CASE sm_sum1 2 37668 25067
+CHECK sm_sum1 0 18446744073709551325
+CASE_BEGIN sm_sumall
+CASE sm_sumall 0 40881 24975
+CASE sm_sumall 1 38569 24966
+CASE sm_sumall 2 37476 24966
+CHECK sm_sumall 0 18446744073709550424
+CASE_BEGIN lg_sum0
+CASE lg_sum0 0 297096 26062
+CASE lg_sum0 1 245217 26056
+CASE lg_sum0 2 239021 26056
+CHECK lg_sum0 0 18446744073679305703
+CASE_BEGIN lg_sum1
+CASE lg_sum1 0 228880 26073
+CASE lg_sum1 1 186673 26067
+CASE lg_sum1 2 177240 26067
+CHECK lg_sum1 0 18446744073651101069
+CASE_BEGIN lg_sumall
+CASE lg_sumall 0 1742748 26558
+CASE lg_sumall 1 1708943 26552
+CASE lg_sumall 2 1706278 26552
+CHECK lg_sumall 0 18446744073709096787
+CASE_BEGIN lg_gap_7x7x2048
+CASE lg_gap_7x7x2048 0 95974 33498
+CASE lg_gap_7x7x2048 1 71249 33492
+CASE lg_gap_7x7x2048 2 65753 33492
+CHECK lg_gap_7x7x2048 0 18446744073620932306
+CASE_BEGIN sm_avgpool2x2
+CASE sm_avgpool2x2 0 74841 39448
+CASE sm_avgpool2x2 1 67878 39442
+CASE sm_avgpool2x2 2 66554 39442
+CHECK sm_avgpool2x2 0 152392
+CASE_BEGIN lg_avgpool2x2
+CASE lg_avgpool2x2 0 677667 348358
+CASE lg_avgpool2x2 1 669197 348352
+CASE lg_avgpool2x2 2 667949 348352
+CHECK lg_avgpool2x2 0 18446744073614085429
+KPROF_DONE 0
+
+Simulation complete.
+*** PASSED *** after 6114533252 cycles
+
+Emulation Performance Summary
+------------------------------
+Wallclock Time Elapsed: 206.5 s
+Host Frequency: 30.000 MHz
+Target Cycles Emulated: 6114533252
+Effective Target Frequency: 29.609 MHz
+FMR: 1.01
+Note: The latter three figures are based on the fastest target clock.
+
+Script done on 2026-12-23 00:56:49-08:00 [COMMAND_EXIT_CODE="0"]

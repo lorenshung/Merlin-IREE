@@ -3,6 +3,9 @@
 
 #include <memory>
 
+#include <optional>
+
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiAttrs.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
@@ -124,6 +127,31 @@ struct GemminiTransformOptions {
 	// Hardware descriptor (DIM, addrLen, scratchpad sizes, dtype widths).
 	GemminiTargetConfig target;
 };
+
+// An elementwise op over i8 operands that Gemmini computes by loading each
+// operand into the accumulator with a scale and storing the total.
+struct Int8Sum {
+	struct Load {
+		int64_t operand; // Operand number in the linalg op, or kConstant.
+		float scale;
+		int64_t repeat = 1;
+	};
+	static constexpr int64_t kConstant = -1;
+
+	SmallVector<Load> loads;
+	int64_t constant = 0; // Value of every element of the kConstant load.
+	float storeScale = 1.0f;
+	bool relu = false;
+	bool widen = false; // Stores i32 instead of saturated i8.
+};
+
+// Matches only when Gemmini's result equals the op's result for every input,
+// unless --iree-gemmini-round-residual-operands allows a rescaled sum.
+std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op);
+
+// True when `op` should get its own Gemmini dispatch. IREE fuses an elementwise
+// op into the dispatch of a linalg producer, which already has a pipeline.
+bool isStandaloneInt8Sum(linalg::GenericOp op);
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createConvertToGemminiPass(
 	const GemminiTransformOptions &options = {});
