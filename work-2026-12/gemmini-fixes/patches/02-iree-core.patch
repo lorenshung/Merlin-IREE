@@ -1,0 +1,42 @@
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/Common/MathTransform.cpp
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/Common/MathTransform.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "iree/compiler/Codegen/Common/FastMathPatterns.h"
+ #include "iree/compiler/Codegen/Common/Passes.h"
++#include "iree/compiler/Codegen/Utils/Utils.h"
+ #include "mlir/Dialect/Arith/IR/Arith.h"
+ #include "mlir/Dialect/Math/Transforms/Approximation.h"
+ #include "mlir/Dialect/Math/Transforms/Passes.h"
+@@ -63,6 +64,13 @@
+     // something that we can really prevent. Avoiding this rewrite helps a bit.
+     return false;
+   }
++  if (name == math::RoundEvenOp::getOperationName() && target &&
++      isRISCV(target.getConfiguration()) &&
++      hasFeature(target.getConfiguration(), "+f")) {
++    // LLVM selects fcvt with the RNE rounding mode inline. The generic
++    // expansion is several times longer.
++    return false;
++  }
+   // Currently enable all non-approximative rewrites.
+   return true;
+ }
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/KernelDispatch.cpp
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/KernelDispatch.cpp
+@@ -2596,6 +2596,15 @@
+       vecTileSizes[i] = 0;
+     }
+   }
++  // Tiling N as a common parallel dimension puts the K2 loop, and with it the QK
++  // matmul and the softmax exponentials, inside the N loop. The scores do not
++  // depend on N, so every N tile would recompute them. Keep a small static N
++  // whole so that the scores are computed once per query.
++  for (int i : opInfo.getNDims()) {
++    if (ShapedType::isStatic(ubs[i]) && ubs[i] <= kTypicalK1Threshold) {
++      vecTileSizes[i] = 0;
++    }
++  }
+   for (auto i : llvm::seq<int64_t>(0, vecTileSizeBounds.size())) {
+     if (vecTileSizes[i] == 0) {
+       continue;
