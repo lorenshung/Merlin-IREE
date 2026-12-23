@@ -25,7 +25,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/IR/Dominance.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include <cmath>
 #include <functional>
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
@@ -109,6 +111,161 @@ struct FoldIdentityRequant final : OpRewritePattern<arith::FPToSIOp> {
 		if (!cast || !isIdentityRequant(op, cast.getIn()))
 			return failure();
 		rewriter.replaceOp(op, cast.getIn());
+		return success();
+	}
+};
+
+// Collects the i8 values that `value` is computed from, looking through scalar
+// ops. A subexpression with a non-i8 input contributes its nearest i8 result.
+static bool collectInt8Leaves(
+	Value value, Block *body, llvm::SmallSetVector<Value, 2> &leaves) {
+	Operation *def = value.getDefiningOp();
+	bool isInt8 = value.getType().isSignlessInteger(8);
+	if (!def || def->getBlock() != body) {
+		if (matchPattern(value, m_Constant()))
+			return true;
+		if (!isInt8 || value.getParentBlock() != body)
+			return false;
+		leaves.insert(value);
+		return true;
+	}
+	llvm::SmallSetVector<Value, 2> inner = leaves;
+	if (llvm::all_of(def->getOperands(),
+			[&](Value v) { return collectInt8Leaves(v, body, inner); })) {
+		leaves = std::move(inner);
+		return true;
+	}
+	if (isInt8)
+		leaves.insert(value);
+	return isInt8;
+}
+
+// Evaluates `value` for the leaf values already in `known`, with the f32
+// arithmetic the target would use. Returns nullopt for an op outside the
+// quantize/dequantize vocabulary or a non-finite intermediate.
+static std::optional<float> evaluateScalar(
+	Value value, llvm::SmallDenseMap<Value, float> &known) {
+	if (auto it = known.find(value); it != known.end())
+		return it->second;
+	Attribute constant;
+	std::optional<float> result;
+	if (matchPattern(value, m_Constant(&constant))) {
+		if (auto f = dyn_cast<FloatAttr>(constant); f && f.getType().isF32())
+			result = f.getValue().convertToFloat();
+		else if (auto i = dyn_cast<IntegerAttr>(constant))
+			result = static_cast<float>(i.getInt());
+	} else if (Operation *op = value.getDefiningOp()) {
+		SmallVector<float, 3> in;
+		for (Value operand : op->getOperands()) {
+			std::optional<float> v = evaluateScalar(operand, known);
+			if (!v)
+				return std::nullopt;
+			in.push_back(*v);
+		}
+		bool toF32 = value.getType().isF32();
+		if (isa<arith::SIToFPOp>(op) && toF32)
+			result = in[0];
+		else if (isa<arith::MulFOp>(op) && toF32)
+			result = in[0] * in[1];
+		else if (isa<arith::DivFOp>(op) && toF32)
+			result = in[0] / in[1];
+		else if (isa<arith::AddFOp>(op) && toF32)
+			result = in[0] + in[1];
+		else if (isa<arith::MaximumFOp>(op) && toF32)
+			result = std::max(in[0], in[1]);
+		else if (isa<arith::MinimumFOp>(op) && toF32)
+			result = std::min(in[0], in[1]);
+		else if (isa<math::RoundEvenOp>(op) && toF32)
+			result = std::nearbyintf(in[0]);
+		else if (isa<arith::FPToSIOp>(op) && value.getType().isInteger(8) &&
+			in[0] >= -128.0f && in[0] < 128.0f)
+			result = std::trunc(in[0]);
+		else if (auto cmp = dyn_cast<arith::CmpIOp>(op);
+				 cmp && cmp.getPredicate() == arith::CmpIPredicate::sgt)
+			result = in[0] > in[1] ? 1.0f : 0.0f;
+		else if (isa<arith::SelectOp>(op))
+			result = in[0] != 0.0f ? in[1] : in[2];
+	}
+	if (!result || !std::isfinite(*result))
+		return std::nullopt;
+	known[value] = *result;
+	return result;
+}
+
+// Replaces f32 requantization of one or two i8 values with a table of all its
+// results: the shortcut additions of ResNet-50 otherwise spend a division and a
+// rounding per element on the scalar core. Every entry is computed with the same
+// f32 operations, so the result does not change.
+struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp op, PatternRewriter &rewriter) const override {
+		auto outType = dyn_cast<MemRefType>(op.getDpsInits()[0].getType());
+		if (!op.hasPureBufferSemantics() || op.getNumDpsInits() != 1 ||
+			op.getNumParallelLoops() != op.getNumLoops() || !outType ||
+			!outType.hasStaticShape() || !outType.getElementType().isInteger(8))
+			return failure();
+		Block *body = op.getBody();
+		Value yielded = body->getTerminator()->getOperand(0);
+		if (!yielded.getDefiningOp())
+			return failure();
+		llvm::SmallSetVector<Value, 2> leaves;
+		if (!collectInt8Leaves(yielded, body, leaves) || leaves.empty() ||
+			leaves.size() > 2 || leaves.contains(yielded))
+			return failure();
+		// Only divisions make the scalar form slower than two loads.
+		int64_t entries = leaves.size() == 1 ? 256 : 65536;
+		if (outType.getNumElements() < entries ||
+			llvm::none_of(*body, [](Operation &o) { return isa<arith::DivFOp>(o); }))
+			return failure();
+
+		// The table index is the leaves' bytes, first leaf high.
+		SmallVector<int8_t> table(entries);
+		for (int64_t i = 0; i < entries; ++i) {
+			llvm::SmallDenseMap<Value, float> known;
+			known[leaves.back()] = static_cast<int8_t>(i & 255);
+			if (leaves.size() == 2)
+				known[leaves[0]] = static_cast<int8_t>(i >> 8);
+			std::optional<float> result = evaluateScalar(yielded, known);
+			if (!result)
+				return failure();
+			table[i] = static_cast<int8_t>(*result);
+		}
+
+		// A dispatch module holds this one function, so nothing else touches it.
+		auto module = op->getParentOfType<ModuleOp>();
+		SymbolTable symbols(module);
+		Location loc = op.getLoc();
+		auto tableType = MemRefType::get({entries}, rewriter.getI8Type());
+		auto data = DenseElementsAttr::get(
+			RankedTensorType::get({entries}, rewriter.getI8Type()),
+			ArrayRef<int8_t>(table));
+		OpBuilder moduleBuilder(module.getContext());
+		auto global = moduleBuilder.create<memref::GlobalOp>(loc,
+			"int8_epilogue_table", moduleBuilder.getStringAttr("private"),
+			tableType, data, /*constant=*/true, /*alignment=*/IntegerAttr());
+		symbols.insert(global, module.getBody()->begin());
+
+		rewriter.setInsertionPoint(op);
+		Value base = rewriter.create<memref::GetGlobalOp>(
+			loc, tableType, global.getSymName());
+		rewriter.setInsertionPoint(body->getTerminator());
+		Value index;
+		for (Value leaf : leaves) {
+			Value byte = rewriter.create<arith::IndexCastUIOp>(
+				loc, rewriter.getIndexType(), leaf);
+			if (index) {
+				Value scale = rewriter.create<arith::ConstantIndexOp>(loc, 256);
+				index = rewriter.create<arith::AddIOp>(loc,
+					rewriter.create<arith::MulIOp>(loc, index, scale), byte);
+			} else {
+				index = byte;
+			}
+		}
+		Value entry = rewriter.create<memref::LoadOp>(loc, base, index);
+		rewriter.modifyOpInPlace(body->getTerminator(),
+			[&] { body->getTerminator()->setOperand(0, entry); });
 		return success();
 	}
 };
@@ -1463,6 +1620,8 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 		}
 
 
+		// Look for the fill first: the allocas created below would hide it.
+		linalg::FillOp zeroInitializer = findZeroInitializer(op, out);
 		Location loc = op.getLoc();
 
 		// 2026-05-19 BIAS-PATH REVERT: do not blindly alias D = out. Real
@@ -1573,7 +1732,6 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 		// gap that made dronet's matmul_3136x32x27 take 16.3M cycles vs the
 		// canonical chipyard equivalent's 28K.
 		Value cArray = out;
-		linalg::FillOp zeroInitializer = findZeroInitializer(op, out);
 		bool hasExternalInitializer =
 			!zeroInitializer && hasExternalStorageProvenance(out);
 		Value dArray = hasExternalInitializer ? out : emptyD;
@@ -2548,6 +2706,10 @@ struct GemminiLowerTileToISAPass final
 		RewritePatternSet epiloguePatterns(&getContext());
 		epiloguePatterns.add<FoldIdentityRequant>(&getContext());
 		if (failed(applyPatternsGreedily(func, std::move(epiloguePatterns))))
+			return signalPassFailure();
+		RewritePatternSet tablePatterns(&getContext());
+		tablePatterns.add<TabulateInt8Epilogue>(&getContext());
+		if (failed(applyPatternsGreedily(func, std::move(tablePatterns))))
 			return signalPassFailure();
 
 		// If the function now contains any TileMatMul/TileConv op, ensure a

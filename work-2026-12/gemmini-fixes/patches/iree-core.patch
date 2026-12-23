@@ -24,7 +24,33 @@
  }
 --- a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/KernelDispatch.cpp
 +++ b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/KernelDispatch.cpp
-@@ -2596,6 +2596,15 @@
+@@ -1505,6 +1505,25 @@
+   }
+ 
+   if (targetAttr && isRISCV(targetAttr.getConfiguration())) {
++    // Without vectors, the 16 accumulators of a 4x4 tile and their operands fit
++    // in the 32 scalar FP registers. A larger tile spills every accumulator.
++    auto outType = cast<ShapedType>(op.getDpsInitOperand(0)->get().getType());
++    if (!hasAnyVFeature(targetAttr.getConfiguration()) &&
++        isa<FloatType>(outType.getElementType())) {
++      // A single row over weights stored by k instead reads 16 columns, one
++      // cache line, at each k.
++      int64_t n = op.getNumLoops() - 2;
++      AffineMap rhsMap = op.getMatchingIndexingMap(op.getDpsInputOperand(1));
++      bool singleRow = n > 0 && op.getStaticLoopRanges()[n - 1] == 1 &&
++                       rhsMap.getResults().back() ==
++                           getAffineDimExpr(n, op.getContext());
++      if (singleRow) {
++        sizes.append({1, 16, 1});
++      } else {
++        sizes.append({4, 4, 1});
++      }
++      return;
++    }
+     // RISC-V natively supports scalar x vector operations so we don't have to
+     // vectorize dimension k. Vectorizing dimension k results in a vector load
+     // and a sequence of vrgather ops to implement the broadcast explicitly.
+@@ -2596,6 +2615,15 @@
        vecTileSizes[i] = 0;
      }
    }
@@ -40,6 +66,81 @@
    for (auto i : llvm::seq<int64_t>(0, vecTileSizeBounds.size())) {
      if (vecTileSizes[i] == 0) {
        continue;
+--- a/third_party/iree_bar/runtime/src/iree/base/allocator.c
++++ b/third_party/iree_bar/runtime/src/iree/base/allocator.c
+@@ -287,7 +287,7 @@
+   ptr_ref[-1] = base_ptr;
+ }
+ 
+-IREE_API_EXPORT iree_status_t iree_allocator_malloc_aligned(
++IREE_API_EXPORT iree_status_t iree_allocator_malloc_aligned_uninitialized(
+     iree_allocator_t allocator, iree_host_size_t byte_length,
+     iree_host_size_t min_alignment, iree_host_size_t offset, void** out_ptr) {
+   IREE_ASSERT_ARGUMENT(out_ptr);
+@@ -312,8 +312,8 @@
+                             "aligned allocation size overflow");
+   }
+   void* unaligned_ptr = NULL;
+-  IREE_RETURN_IF_ERROR(
+-      iree_allocator_malloc(allocator, total_length, (void**)&unaligned_ptr));
++  IREE_RETURN_IF_ERROR(iree_allocator_malloc_uninitialized(
++      allocator, total_length, (void**)&unaligned_ptr));
+   void* aligned_ptr = iree_aligned_ptr(unaligned_ptr, alignment, offset);
+ 
+   iree_aligned_ptr_set_base(aligned_ptr, unaligned_ptr);
+@@ -321,6 +321,15 @@
+   return iree_ok_status();
+ }
+ 
++IREE_API_EXPORT iree_status_t iree_allocator_malloc_aligned(
++    iree_allocator_t allocator, iree_host_size_t byte_length,
++    iree_host_size_t min_alignment, iree_host_size_t offset, void** out_ptr) {
++  IREE_RETURN_IF_ERROR(iree_allocator_malloc_aligned_uninitialized(
++      allocator, byte_length, min_alignment, offset, out_ptr));
++  memset(*out_ptr, 0, byte_length);
++  return iree_ok_status();
++}
++
+ IREE_API_EXPORT iree_status_t iree_allocator_realloc_aligned(
+     iree_allocator_t allocator, iree_host_size_t byte_length,
+     iree_host_size_t min_alignment, iree_host_size_t offset, void** inout_ptr) {
+--- a/third_party/iree_bar/runtime/src/iree/base/allocator.h
++++ b/third_party/iree_bar/runtime/src/iree/base/allocator.h
+@@ -634,6 +634,11 @@
+     iree_allocator_t allocator, iree_host_size_t byte_length,
+     iree_host_size_t min_alignment, iree_host_size_t offset, void** out_ptr);
+ 
++// As iree_allocator_malloc_aligned, but the contents are undefined.
++IREE_API_EXPORT iree_status_t iree_allocator_malloc_aligned_uninitialized(
++    iree_allocator_t allocator, iree_host_size_t byte_length,
++    iree_host_size_t min_alignment, iree_host_size_t offset, void** out_ptr);
++
+ // Reallocates memory to |byte_length|, growing or shrinking as needed.
+ // Only valid on memory allocated with iree_allocator_malloc_aligned.
+ // The newly reallocated memory will have the byte at |offset| aligned to at
+--- a/third_party/iree_bar/runtime/src/iree/hal/buffer_heap.c
++++ b/third_party/iree_bar/runtime/src/iree/hal/buffer_heap.c
+@@ -66,7 +66,7 @@
+   // It must be aligned to the minimum buffer alignment.
+   out_data->data_length = allocation_size;
+   uint8_t* data_ptr = 0;
+-  IREE_RETURN_IF_ERROR(iree_allocator_malloc_aligned(
++  IREE_RETURN_IF_ERROR(iree_allocator_malloc_aligned_uninitialized(
+       data_allocator, allocation_size, IREE_HAL_HEAP_BUFFER_ALIGNMENT,
+       /*offset=*/0, (void**)&data_ptr));
+   IREE_ASSERT_TRUE(iree_host_size_has_alignment(
+@@ -99,9 +99,10 @@
+   // Allocate with the data starting at offset header_size aligned to the
+   // minimum required buffer alignment. The header itself will still be aligned
+   // to the natural alignment but our buffer alignment is often much larger.
+-  IREE_RETURN_IF_ERROR(iree_allocator_malloc_aligned(
++  IREE_RETURN_IF_ERROR(iree_allocator_malloc_aligned_uninitialized(
+       host_allocator, total_size, IREE_HAL_HEAP_BUFFER_ALIGNMENT, header_size,
+       (void**)&buffer));
++  memset(buffer, 0, sizeof(*buffer));  // the storage stays undefined
+   *out_buffer = buffer;
+ 
+   // Set bit indicating that we need to free the metadata with
 --- a/third_party/iree_bar/runtime/src/iree/hal/local/elf/platform/generic.c
 +++ b/third_party/iree_bar/runtime/src/iree/hal/local/elf/platform/generic.c
 @@ -15,6 +15,10 @@

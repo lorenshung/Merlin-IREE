@@ -31,6 +31,9 @@
 #include <numeric>
 #include <optional>
 
+#include "iree/compiler/Dialect/TensorExt/IR/TensorExtDialect.h"
+#include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
+#include "iree/compiler/Dialect/Util/IR/UtilOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
@@ -1755,6 +1758,176 @@ struct FlattenInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
 	}
 };
 
+// Reads the weights of a scalar fp32 matmul by row. Each step of the inner loop
+// otherwise jumps a full weight row and misses the cache.
+struct TransposeFloatWeightsPattern final
+	: OpInterfaceRewritePattern<linalg::LinalgOp> {
+	using OpInterfaceRewritePattern::OpInterfaceRewritePattern;
+
+	// Narrower weight matrices stay in the L1 cache in either layout.
+	static constexpr int64_t kMinColumns = 256;
+
+	LogicalResult matchAndRewrite(
+		linalg::LinalgOp op, PatternRewriter &rewriter) const override {
+		auto batched = dyn_cast<linalg::BatchMatmulOp>(op.getOperation());
+		auto plain = dyn_cast<linalg::MatmulOp>(op.getOperation());
+		if (!op.hasPureTensorSemantics() || (!batched && !plain) ||
+			(batched && batched.hasUserDefinedMaps()) ||
+			(plain && plain.hasUserDefinedMaps()))
+			return failure();
+		Value lhs = op.getDpsInputs()[0], rhs = op.getDpsInputs()[1];
+		Value init = op.getDpsInits()[0];
+		auto rhsType = cast<RankedTensorType>(rhs.getType());
+		auto outType = cast<RankedTensorType>(init.getType());
+		if (!rhsType.hasStaticShape() || !outType.hasStaticShape() ||
+			!rhsType.getElementType().isF32() ||
+			!outType.getElementType().isF32() ||
+			rhsType.getShape().back() < kMinColumns ||
+			!cast<RankedTensorType>(lhs.getType()).getElementType().isF32() ||
+			(batched && outType.getDimSize(0) != 1) || !isConstantData(rhs))
+			return failure();
+
+		Location loc = op.getLoc();
+		SmallVector<ReassociationIndices> dropBatch = {{0, 1}, {2}};
+		auto flatten = [&](Value v) -> Value {
+			return batched ? rewriter.create<tensor::CollapseShapeOp>(
+								 loc, v, dropBatch)
+						   : v;
+		};
+		lhs = flatten(lhs);
+		rhs = flatten(rhs);
+		Value out = flatten(init);
+		ArrayRef<int64_t> shape = cast<RankedTensorType>(rhs.getType()).getShape();
+		Value empty = rewriter.create<tensor::EmptyOp>(
+			loc, ArrayRef{shape[1], shape[0]}, rewriter.getF32Type());
+		Value byRow = rewriter
+						  .create<linalg::TransposeOp>(
+							  loc, rhs, empty, ArrayRef<int64_t>{1, 0})
+						  ->getResult(0);
+		AffineExpr m, n, k;
+		bindDims(rewriter.getContext(), m, n, k);
+		SmallVector<AffineMap> maps;
+		for (auto [row, column] : {std::pair(m, k), std::pair(n, k), std::pair(m, n)})
+			maps.push_back(AffineMap::get(3, 0, {row, column}, rewriter.getContext()));
+		auto product = rewriter.create<linalg::GenericOp>(loc, out.getType(),
+			ValueRange{lhs, byRow}, out, maps,
+			ArrayRef{utils::IteratorType::parallel, utils::IteratorType::parallel,
+				utils::IteratorType::reduction},
+			[](OpBuilder &b, Location loc, ValueRange args) {
+				Value mul = b.create<arith::MulFOp>(loc, args[0], args[1]);
+				Value sum = b.create<arith::AddFOp>(loc, args[2], mul);
+				b.create<linalg::YieldOp>(loc, sum);
+			});
+		if (batched)
+			rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(
+				op, outType, product.getResult(0), dropBatch);
+		else
+			rewriter.replaceOp(op, product);
+		return success();
+	}
+
+  private:
+	// Constants and views of them, so the transpose runs once at load time.
+	static bool isConstantData(Value v) {
+		while (Operation *def = v.getDefiningOp()) {
+			if (matchPattern(v, m_Constant()) ||
+				isa<IREE::Util::GlobalLoadOpInterface>(def))
+				return true;
+			if (!isa<tensor::ExpandShapeOp, tensor::CollapseShapeOp,
+					linalg::TransposeOp, linalg::BroadcastOp>(def))
+				return false;
+			v = def->getOperand(0);
+		}
+		return false;
+	}
+};
+
+// Views a static i8 tensor whose rows are whole 8-byte words as i64 words, or
+// an i64 tensor as the i8 tensor `type`. Neither direction moves data.
+static Value castToWords(OpBuilder &b, Location loc, Value v) {
+	auto type = cast<RankedTensorType>(v.getType());
+	SmallVector<int64_t> shape(type.getShape());
+	shape.back() /= 8;
+	return b.create<IREE::TensorExt::BitCastOp>(
+		loc, RankedTensorType::get(shape, b.getI64Type()), v, ValueRange{});
+}
+static Value castFromWords(OpBuilder &b, Location loc, Value v, Type type) {
+	return b.create<IREE::TensorExt::BitCastOp>(loc, type, v, ValueRange{});
+}
+static bool hasWordRows(Value v) {
+	auto type = dyn_cast<RankedTensorType>(v.getType());
+	return type && type.getRank() > 0 && type.hasStaticShape() &&
+		type.getElementType().isInteger(8) && type.getShape().back() % 8 == 0;
+}
+
+// Rocket has no vector unit, so an i8 copy moves one byte per load and store.
+// These two patterns move whole rows as i64 words: the convolution windows
+// gathered for a matmul, and the zero padding around a feature map.
+struct GatherInt8AsWordsPattern final : OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp op, PatternRewriter &rewriter) const override {
+		if (!op.hasPureTensorSemantics() || op.getNumDpsInputs() != 1 ||
+			op.getNumDpsInits() != 1 ||
+			op.getNumParallelLoops() != op.getNumLoops() ||
+			op.getBody()->getTerminator()->getOperand(0) !=
+				op.getBody()->getArgument(0) ||
+			!op.getDpsInits()[0].getDefiningOp<tensor::EmptyOp>())
+			return failure();
+		Value in = op.getDpsInputs()[0], result = op.getResult(0);
+		SmallVector<AffineMap> maps = op.getIndexingMapsArray();
+		unsigned last = op.getNumLoops() - 1;
+		if (!hasWordRows(in) || !hasWordRows(result) || !maps[1].isIdentity() ||
+			maps[0].getResults().back() != getAffineDimExpr(last, op.getContext()) ||
+			llvm::any_of(maps[0].getResults().drop_back(),
+				[&](AffineExpr e) { return e.isFunctionOfDim(last); }) ||
+			cast<RankedTensorType>(in.getType()).getShape().back() !=
+				cast<RankedTensorType>(result.getType()).getShape().back())
+			return failure();
+		Location loc = op.getLoc();
+		Value words = castToWords(rewriter, loc, in);
+		SmallVector<int64_t> shape(
+			cast<RankedTensorType>(result.getType()).getShape());
+		shape.back() /= 8;
+		Value empty = rewriter.create<tensor::EmptyOp>(
+			loc, shape, rewriter.getI64Type());
+		auto copy = rewriter.create<linalg::GenericOp>(loc, empty.getType(), words,
+			empty, maps, op.getIteratorTypesArray(),
+			[](OpBuilder &b, Location l, ValueRange args) {
+				b.create<linalg::YieldOp>(l, args[0]);
+			});
+		rewriter.replaceOp(op,
+			castFromWords(rewriter, loc, copy.getResult(0), result.getType()));
+		return success();
+	}
+};
+
+struct PadInt8AsWordsPattern final : OpRewritePattern<tensor::PadOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		tensor::PadOp op, PatternRewriter &rewriter) const override {
+		Value fill = op.getConstantPaddingValue();
+		if (!fill || !matchPattern(fill, m_Zero()) || !hasWordRows(op.getSource()) ||
+			!hasWordRows(op.getResult()) || op.getStaticLow().back() != 0 ||
+			op.getStaticHigh().back() != 0)
+			return failure();
+		Location loc = op.getLoc();
+		Value words = castToWords(rewriter, loc, op.getSource());
+		SmallVector<int64_t> shape(op.getResultType().getShape());
+		shape.back() /= 8;
+		Value zero = rewriter.create<arith::ConstantOp>(
+			loc, rewriter.getI64IntegerAttr(0));
+		Value padded = rewriter.create<tensor::PadOp>(loc,
+			RankedTensorType::get(shape, rewriter.getI64Type()), words,
+			op.getMixedLowPad(), op.getMixedHighPad(), zero);
+		rewriter.replaceOp(
+			op, castFromWords(rewriter, loc, padded, op.getResultType()));
+		return success();
+	}
+};
+
 // Folds truncf(constant) with the rounding the op itself performs. The upstream
 // folder declines when the conversion is inexact, which leaves f64 quantization
 // scales in the IR and hides every requantization from the matmul store fold.
@@ -1780,6 +1953,12 @@ struct FoldInexactTruncFConstant final : OpRewritePattern<arith::TruncFOp> {
 
 struct GemminiPreprocessPass final
 	: public impl::GemminiPreprocessPassBase<GemminiPreprocessPass> {
+	void getDependentDialects(DialectRegistry &registry) const override {
+		impl::GemminiPreprocessPassBase<
+			GemminiPreprocessPass>::getDependentDialects(registry);
+		registry.insert<IREE::TensorExt::IREETensorExtDialect>();
+	}
+
 	void runOnOperation() override {
 		RewritePatternSet patterns(&getContext());
 		// SplitRescaleHeadFromActivationTailPattern is defined but not
@@ -1792,6 +1971,8 @@ struct GemminiPreprocessPass final
 			FlattenPointwiseConvToMatmulPattern,
 			GatherConvWindowsToMatmulPattern, SplitBatchMatmulPattern,
 			SumToMatmulPattern, FlattenInt8SumPattern,
+			TransposeFloatWeightsPattern, GatherInt8AsWordsPattern,
+			PadInt8AsWordsPattern,
 			ConvertDequantMaxPoolQuantPattern,
 			FoldF32BiasQDQIntoI32MatmulPattern,
 			SinkExpandPastI32QDQPattern,
