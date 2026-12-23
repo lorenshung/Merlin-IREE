@@ -1,6 +1,6 @@
 # Kernel cycles, October compiler vs fixed
 
-Warm Rocket cycles on the local U250, one run each. No suffix is variant A (raw i32 output). `_B` is requantized to i8. `res_` adds the i8 shortcut. `nconv_` is a native `linalg.conv_2d` at batch 1.
+Warm Rocket cycles on the local U250, one run each. These predate the latest speedups. [F2.md](F2.md) has current numbers. No suffix is variant A (raw i32 output). `_B` is requantized to i8. `res_` adds the i8 shortcut. `nconv_` is a native `linalg.conv_2d` at batch 1.
 
 All 40 kernels match NumPy bit for bit. The final compiler generates the same assembly for this suite as the build that ran.
 
