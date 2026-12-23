@@ -156,3 +156,58 @@ func.func @pool_chain_scale_mismatch(%arg0: tensor<56x56x32xi8>) -> tensor<32x27
 // CHECK: arith.maximumf
 // CHECK: arith.divf
 // CHECK-NOT: arith.maxsi
+
+// -----
+
+// ResNet's pool is padded with -inf between the dequant and the transpose. The
+// requantization clamps -inf to -128, so padding the i8 tensor with -128 is exact.
+// CHECK-LABEL: func.func @padded_pool
+// CHECK: %[[LOW:.+]] = arith.constant -128 : i8
+// CHECK: tensor.pad %arg0 low[1, 1, 0] high[1, 1, 0]
+// CHECK: arith.maxsi
+// CHECK-NOT: arith.maximumf
+func.func @padded_pool(%arg0: tensor<54x54x32xi8>) -> tensor<32x27x27xi8> {
+  %cst = arith.constant 0xFF800000 : f32
+  %cst_0 = arith.constant 0.0250296649 : f32
+  %cst_1 = arith.constant 0.000000e+00 : f32
+  %cst_2 = arith.constant -1.280000e+02 : f32
+  %cst_3 = arith.constant 1.270000e+02 : f32
+  %1 = tensor.empty() : tensor<32x27x27xi8>
+  %2 = tensor.empty() : tensor<32x27x27xf32>
+  %3 = tensor.empty() : tensor<3x3xf32>
+  %4 = tensor.empty() : tensor<54x54x32xf32>
+  %5 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel"]} ins(%arg0 : tensor<54x54x32xi8>) outs(%4 : tensor<54x54x32xf32>) {
+  ^bb0(%in: i8, %out: f32):
+    %9 = arith.sitofp %in : i8 to f32
+    %10 = arith.mulf %9, %cst_0 : f32
+    linalg.yield %10 : f32
+  } -> tensor<54x54x32xf32>
+  %chw_init = tensor.empty() : tensor<32x56x56xf32>
+  %padded = tensor.pad %5 low[1, 1, 0] high[1, 1, 0] {
+  ^bb0(%i: index, %j: index, %k: index):
+    tensor.yield %cst : f32
+  } : tensor<54x54x32xf32> to tensor<56x56x32xf32>
+  // HWC -> CHW transpose: out[d0,d1,d2] = in[d1,d2,d0]
+  %chw_val = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d1, d2, d0)>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel"]} ins(%padded : tensor<56x56x32xf32>) outs(%chw_init : tensor<32x56x56xf32>) {
+  ^bb0(%in: f32, %out: f32):
+    linalg.yield %in : f32
+  } -> tensor<32x56x56xf32>
+  %6 = linalg.fill ins(%cst : f32) outs(%2 : tensor<32x27x27xf32>) -> tensor<32x27x27xf32>
+  // Pool reads CHW input with window stride 2.
+  %7 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4) -> (d0, d1 * 2 + d3, d2 * 2 + d4)>, affine_map<(d0, d1, d2, d3, d4) -> (d3, d4)>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction"]} ins(%chw_val, %3 : tensor<32x56x56xf32>, tensor<3x3xf32>) outs(%6 : tensor<32x27x27xf32>) {
+  ^bb0(%in: f32, %in_4: f32, %out: f32):
+    %9 = arith.maximumf %out, %in : f32
+    linalg.yield %9 : f32
+  } -> tensor<32x27x27xf32>
+  %8 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d0, d1, d2)>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel"]} ins(%7 : tensor<32x27x27xf32>) outs(%1 : tensor<32x27x27xi8>) {
+  ^bb0(%in: f32, %out: i8):
+    %9 = arith.divf %in, %cst_0 : f32
+    %10 = math.roundeven %9 : f32
+    %11 = arith.addf %10, %cst_1 : f32
+    %12 = arith.maximumf %11, %cst_2 : f32
+    %13 = arith.minimumf %12, %cst_3 : f32
+    %14 = arith.fptosi %13 : f32 to i8
+    linalg.yield %14 : i8
+  } -> tensor<32x27x27xi8>
+  return %8 : tensor<32x27x27xi8>
+}

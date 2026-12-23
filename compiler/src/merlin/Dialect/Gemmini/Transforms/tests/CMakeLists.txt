@@ -2,6 +2,20 @@ iree_lit_test_suite(
   NAME
   lit
   SRCS
+  "unsupported-tile-layout.mlir"
+  "strided-tile-addresses.mlir"
+  "bounded-output-tiles.mlir"
+  "late-epilogue-views.mlir"
+  "native-int-mm.mlir"
+  "native-conv.mlir"
+  "conv-output-row-pitch.mlir"
+  "preprocess-conv-batch-matmul.mlir"
+  "preprocess-pointwise-conv.mlir"
+  "preprocess-sum.mlir"
+  "int8-sum.mlir"
+  "int8-epilogue-table.mlir"
+  "preprocess-word-copies.mlir"
+  "float-matmul-tile.mlir"
   "convert-to-gemmini.mlir"
   "fp8-no-convert.mlir"
   "fuse-matmul-rescale.mlir"

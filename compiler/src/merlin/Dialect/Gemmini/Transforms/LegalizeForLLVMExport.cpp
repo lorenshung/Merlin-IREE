@@ -17,6 +17,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <cmath>
 #include <cstdlib>
 
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
@@ -26,21 +27,29 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiDialect.h"
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiOps.h"
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Transforms.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
+#include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenOps.h"
+#include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenDialect.h"
 #include "mlir/Support/LLVM.h"
 #include "third_party/iree_bar/runtime/src/iree/hal/local/loaders/merlin_debug_addresses.h"
 
@@ -76,75 +85,21 @@ scale_t_bits scale_t_to_scale_t_bits(scale_t x) {
 
 // This function is used to insert a fence operation to ensure that the
 // NPU and CPU memory operations are executed in the correct order.
-// Use sequentially consistent ordering for strongest memory guarantee.
-void insertFence(Location loc, ConversionPatternRewriter &rewriter) {
-	auto ordering = LLVM::AtomicOrdering::seq_cst;
-	rewriter.create<LLVM::FenceOp>(loc, ordering);
-}
-
-// FIX (2026-05-19) — gemmini-subspan-offset-dropped: when the memref
-// operand of `gemmini.tile_matmul` comes from
-// `hal.interface.binding.subspan offset(%c<N>)`, IREE's LLVMCPU lowering
-// uses `MemRefDescriptor::fromStaticShape` whenever the bufferized
-// memref's StridedLayoutAttr is fully static. That helper stores the
-// raw binding base pointer in both `allocated_ptr` and `aligned_ptr`
-// fields, and parks the static offset in the descriptor's `offset`
-// slot. The Gemmini lowering reads `aligned_ptr` via
-// `memref::ExtractAlignedPointerAsIndexOp` — so it never sees the
-// subspan's `byte_offset` operand, and the resulting `mvin` reads
-// bytes from rodata + 0 instead of rodata + N. Bindings that carry the
-// `Indirect` flag are unaffected because the runtime pre-applies the
-// offset to the binding pointer, but bare `ReadOnly` bindings reach
-// Gemmini's mvin path with the offset still owed.
 //
-// `walkBackToSubspanByteOffset` walks the def-use chain backward from
-// `operand` through view/cast/reinterpret/extract_strided_metadata ops
-// to the originating `IREE::HAL::InterfaceBindingSubspanOp`, and
-// returns its `byte_offset` SSA value (or {} if the chain doesn't lead
-// to a subspan cleanly). The caller adds it to the pointer extracted
-// from the memref descriptor.
-static std::optional<Value> walkBackToSubspanByteOffset(Value operand) {
-	Value cur = operand;
-	// Bound iterations to avoid cycles in pathological IR.
-	for (int hop = 0; hop < 16; ++hop) {
-		if (!cur)
-			return std::nullopt;
-		Operation *def = cur.getDefiningOp();
-		if (!def)
-			return std::nullopt;
-		if (auto subspan = dyn_cast<
-				mlir::iree_compiler::IREE::HAL::InterfaceBindingSubspanOp>(
-				def)) {
-			// FIX (2026-05-21): always apply byte_offset, regardless of
-			// the Indirect flag. Empirical evidence (bprobe traces) shows
-			// the IREE local-task runtime does NOT pre-resolve the
-			// byte_offset for Indirect bindings (or if it does, the
-			// downstream codegen still applies its own GEP-based offset).
-			// The standard memref->LLVM lowering ALWAYS applies the
-			// byte_offset via the memref descriptor's offset field. For
-			// the Gemmini MVIN/MVOUT lowering to be consistent with the
-			// readers/writers in adjacent CPU dispatches, we MUST apply
-			// the same offset here. The previous 2026-05-20 patch (skip
-			// for Indirect) caused MVOUT to write at base+0 while the
-			// next dispatch's standard codegen read at base+byte_offset,
-			// silently dropping the matmul output — producing the long-
-			// observed "constant" wrong i32 for dronet d16/d18.
-			return subspan.getByteOffset();
-		}
-		// Common view-like ops that preserve the underlying allocation.
-		if (auto vli = dyn_cast<ViewLikeOpInterface>(def)) {
-			cur = vli.getViewSource();
-			continue;
-		}
-		// Fall back to the first operand for unrecognised single-operand
-		// passthrough ops (UnrealizedConversionCastOp, builtin.cast, etc.).
-		if (def->getNumOperands() == 1) {
-			cur = def->getOperand(0);
-			continue;
-		}
-		return std::nullopt;
-	}
-	return std::nullopt;
+// LLVM's seq_cst FenceOp lowers to `fence rw, rw` on RISC-V. Gemmini's DMA
+// participates in the I/O predecessor/successor sets, and the canonical
+// libgemmini synchronization primitive is the unqualified `fence` instruction
+// (`fence iorw, iorw`). The narrower LLVM fence allowed a CPU epilogue in the
+// same dispatch to read an MVOUT destination before Gemmini completed it.
+void insertFence(Location loc, OpBuilder &rewriter) {
+	auto asmDialect = LLVM::AsmDialectAttr::get(
+		rewriter.getContext(), LLVM::AsmDialect::AD_ATT);
+	LLVM::InlineAsmOp::create(rewriter, loc,
+		/*resultTypes=*/TypeRange(), /*operands=*/ValueRange(),
+		/*asm_string=*/"fence", /*constraints=*/"",
+		/*has_side_effects=*/true, /*is_align_stack=*/false,
+		LLVM::TailCallKind::None, asmDialect,
+		/*operand_attrs=*/ArrayAttr());
 }
 
 template <typename IntrOp = MvinIntrOp>
@@ -646,6 +601,28 @@ struct GemminiComputeAccumulatedLowering
 	int64_t addrLen;
 };
 
+// IREE's metadata op preserves binding byte offsets until binding optimization
+// is complete. Its offset is in elements and includes subview offsets, including
+// runtime workgroup indices. Extract the pointer from the returned zero-offset
+// base, then add the offset exactly once. Do not walk back separately to the
+// binding.
+static Value getElementAddress(
+	Value memref, Location loc, OpBuilder &rewriter) {
+	auto metadata = rewriter.create<
+		mlir::iree_compiler::IREE::Codegen::ExtractStridedMetadataOp>(
+		loc, memref);
+	Value base = rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
+		loc, metadata.getBaseBuffer());
+	auto type = cast<MemRefType>(memref.getType());
+	Value bytes = rewriter.create<arith::ConstantIndexOp>(
+		loc, type.getElementTypeBitWidth() / 8);
+	Value offset =
+		rewriter.create<arith::MulIOp>(loc, metadata.getOffset(), bytes);
+	Value pointer = rewriter.create<arith::AddIOp>(loc, base, offset);
+	return rewriter.create<arith::IndexCastOp>(
+		loc, rewriter.getI64Type(), pointer);
+}
+
 class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 	void gemminiLoopWs(size_t i, size_t j, size_t k, size_t padI, size_t padJ,
 		size_t padK, Value &a, Value &b, Value &d, Value &c, size_t aRowStride,
@@ -700,10 +677,168 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 		bool aTranspose, bool bTranspose, bool fullC, bool lowD, bool noBias,
 		bool repeatingBias, int act, TileMatMulOp &tileMatMulOp,
 		ConversionPatternRewriter &rewriter) const {
+		// The target's narrow-output LoopMatmulStC requires I and J tile
+		// counts to be multiples of tilesPerMxBlock (2 for DIM=16).  That is
+		// not true for general edge tiles.  Use the canonical explicit WS
+		// sequence from gemmini.h::sp_tiled_matmul_ws instead: MVIN3(D),
+		// MVIN2(B), MVIN(A), PRELOAD/COMPUTE with a garbage D operand, and
+		// MVOUT after the final K tile.  This keeps weight-stationary
+		// semantics (required when hardcode_d_to_garbage_addr=true) without
+		// relying on the LOOP_WS controller's MX-block store restriction.
+		const uint32_t aSpAddrStart = 0;
+		const uint32_t bSpAddrStart = BANK_NUM * bankRows - k * j * dim;
+		const uint32_t dSpAddrStart = 1u << (addrLen - 1);
+		const uint32_t cSpAddrStart =
+			(3u << (addrLen - 2)) | ((uint32_t)fullC << (addrLen - 3));
+		const size_t maxBlockLen =
+			clampSingleBlockMvin ? 1u : (MAX_BYTES / (dim * sizeOfElemT));
+		const size_t maxBlockLenAcc =
+			clampSingleBlockMvin ? 1u : (MAX_BYTES / (dim * sizeOfAccT));
+		const size_t aBlocks = aTranspose ? std::min(i, maxBlockLen)
+											: std::min(k, maxBlockLen);
+		const size_t bBlocks = bTranspose ? std::min(k, maxBlockLen)
+											: std::min(j, maxBlockLen);
+		const size_t dBlocks =
+			lowD ? std::min(j, maxBlockLen) : std::min(j, maxBlockLenAcc);
+		const size_t cBlocks = fullC ? 1u : std::min(j, maxBlockLen);
+		const size_t sizeofD = lowD ? sizeOfElemT : sizeOfAccT;
+		const size_t sizeofC = fullC ? sizeOfAccT : sizeOfElemT;
+		Location loc = a.getLoc();
+		const bool dAddrNull = llvm::dyn_cast<arith::ConstantOp>(d.getDefiningOp()) &&
+			getNumberFromValue(d) == 0;
+		const bool cAddrNull = llvm::dyn_cast<arith::ConstantOp>(c.getDefiningOp()) &&
+			getNumberFromValue(c) == 0;
 
-		gemminiLoopWs(i, j, k, padI, padJ, padK, a, b, d, c, strideA, strideB,
-			repeatingBias ? 0 : strideD, strideC, aTranspose, bTranspose, fullC,
-			lowD, !noBias, act, tileMatMulOp, rewriter);
+		// Make preceding CPU stores (notably synthesized zero bias) visible to
+		// Gemmini DMA before the first load.
+		insertFence(loc, rewriter);
+
+		if (!dAddrNull && !noBias) {
+			for (size_t ii = 0; ii < i; ++ii) {
+				const size_t rows = dim - (ii == i - 1 ? padI : 0);
+				for (size_t jj = 0; jj < j; jj += dBlocks) {
+					const size_t biasRow = repeatingBias ? 0 : ii;
+					const size_t offset =
+						(biasRow * strideD + jj) * dim * sizeofD;
+					const uint32_t spAddr =
+						dSpAddrStart + (ii * j + jj) * dim;
+					const size_t blocks = std::min(dBlocks, j - jj);
+					const size_t cols =
+						blocks * dim - (jj + blocks >= j ? padJ : 0);
+					gemminiMvinOffset<Mvin3IntrOp>(
+						d, offset, spAddr, cols, rows, addrLen, rewriter);
+				}
+			}
+		}
+
+		for (size_t kk = 0; kk < k; ++kk) {
+			for (size_t jj = 0; jj < j; ++jj) {
+				for (size_t ii = 0; ii < i; ++ii) {
+					const uint32_t aSpAddr = aTranspose
+						? aSpAddrStart + (kk * i + ii) * dim
+						: aSpAddrStart + (ii * k + kk) * dim;
+					const uint32_t bSpAddr = bTranspose
+						? bSpAddrStart + (jj * k + kk) * dim
+						: bSpAddrStart + (kk * j + jj) * dim;
+					const uint32_t cSpAddr = cSpAddrStart + (ii * j + jj) * dim;
+
+					if (aTranspose) {
+						if (jj == 0 && ii % aBlocks == 0) {
+							const size_t blocks = std::min(aBlocks, i - ii);
+							const size_t offset =
+								(kk * strideA + ii) * dim * sizeOfElemT;
+							const size_t cols = blocks * dim -
+								(ii + blocks >= i ? padI : 0);
+							const size_t rows = dim - (kk == k - 1 ? padK : 0);
+							gemminiMvinOffset(
+								a, offset, aSpAddr, cols, rows, addrLen, rewriter);
+						}
+					} else if (jj == 0 && kk % aBlocks == 0) {
+						const size_t blocks = std::min(aBlocks, k - kk);
+						const size_t offset =
+							(ii * strideA + kk) * dim * sizeOfElemT;
+						const size_t cols =
+							blocks * dim - (kk + blocks >= k ? padK : 0);
+						const size_t rows = dim - (ii == i - 1 ? padI : 0);
+						gemminiMvinOffset(
+							a, offset, aSpAddr, cols, rows, addrLen, rewriter);
+					}
+
+					if (bTranspose) {
+						if (ii == 0 && kk % bBlocks == 0) {
+							const size_t blocks = std::min(bBlocks, k - kk);
+							const size_t offset =
+								(jj * strideB + kk) * dim * sizeOfElemT;
+							const size_t cols = blocks * dim -
+								(kk + blocks >= k ? padK : 0);
+							const size_t rows = dim - (jj == j - 1 ? padJ : 0);
+							gemminiMvinOffset<Mvin2IntrOp>(
+								b, offset, bSpAddr, cols, rows, addrLen, rewriter);
+						}
+					} else if (ii == 0 && jj % bBlocks == 0) {
+						const size_t blocks = std::min(bBlocks, j - jj);
+						const size_t offset =
+							(kk * strideB + jj) * dim * sizeOfElemT;
+						const size_t cols =
+							blocks * dim - (jj + blocks >= j ? padJ : 0);
+						const size_t rows = dim - (kk == k - 1 ? padK : 0);
+						gemminiMvinOffset<Mvin2IntrOp>(
+							b, offset, bSpAddr, cols, rows, addrLen, rewriter);
+					}
+
+					uint32_t outSpAddr = cSpAddr;
+					const bool noBiasNewMatrix = noBias && !dAddrNull && kk == 0;
+					if (noBiasNewMatrix)
+						outSpAddr &= ~(1u << (addrLen - 2));
+					const uint32_t preSpAddr = ii == 0 ? bSpAddr : GARBAGE_ADDR;
+					const size_t aCols = dim - (kk == k - 1 ? padK : 0);
+					const size_t aRows = dim - (ii == i - 1 ? padI : 0);
+					const size_t bCols = dim - (jj == j - 1 ? padJ : 0);
+					const size_t bRows = dim - (kk == k - 1 ? padK : 0);
+					const size_t cCols = bCols;
+					const size_t cRows = aRows;
+					auto constant = [&](uint64_t value) {
+						return rewriter.create<arith::ConstantOp>(
+							loc, rewriter.getI64IntegerAttr(value));
+					};
+					Value preAddrOp = constant(preSpAddr);
+					Value outAddrOp = constant(outSpAddr);
+					Value bRowsOp = constant(bRows);
+					Value bColsOp = constant(bCols);
+					Value cRowsOp = constant(cRows);
+					Value cColsOp = constant(cCols);
+					rewriter.create<PreloadOp>(loc, preAddrOp, outAddrOp,
+						bRowsOp, bColsOp, cRowsOp, cColsOp);
+					Value aAddrOp = constant(aSpAddr);
+					Value garbageOp = constant(GARBAGE_ADDR);
+					Value aRowsOp = constant(aRows);
+					Value aColsOp = constant(aCols);
+					Value dimOp = constant(dim);
+					if (ii == 0) {
+						rewriter.create<ComputePreloadedOp>(loc, aAddrOp, garbageOp,
+							aRowsOp, aColsOp, dimOp, dimOp);
+					} else {
+						rewriter.create<ComputeAccumulatedOp>(loc, aAddrOp, garbageOp,
+							aRowsOp, aColsOp, dimOp, dimOp);
+					}
+
+					if (!cAddrNull && kk == k - 1 &&
+						(act != LAYERNORM && act != SOFTMAX) &&
+						(jj == j - 1 || jj % cBlocks == cBlocks - 1)) {
+						const size_t roundedJ = (jj / cBlocks) * cBlocks;
+						const size_t blocks = std::min(cBlocks, j - roundedJ);
+						const size_t offset =
+							(ii * strideC + roundedJ) * dim * sizeofC;
+						const uint32_t roundedCSpAddr =
+							cSpAddrStart + (ii * j + roundedJ) * dim;
+						const size_t cols = blocks * dim -
+							(roundedJ + blocks >= j ? padJ : 0);
+						gemminiMvoutOffset(c, offset, roundedCSpAddr, cols, cRows,
+							addrLen, rewriter);
+					}
+				}
+			}
+		}
 	}
 
 	// Tiling functions
@@ -1842,81 +1977,34 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 		MemRefType bArrayType = dyn_cast<MemRefType>(bArray.getType());
 		MemRefType cArrayType = dyn_cast<MemRefType>(cArray.getType());
 		MemRefType dArrayType = dyn_cast<MemRefType>(dArray.getType());
-		StridedLayoutAttr aArrayLayout =
-			dyn_cast<StridedLayoutAttr>(aArrayType.getLayout());
-		StridedLayoutAttr bArrayLayout =
-			dyn_cast<StridedLayoutAttr>(bArrayType.getLayout());
-		StridedLayoutAttr cArrayLayout =
-			dyn_cast<StridedLayoutAttr>(cArrayType.getLayout());
-		SmallVector<Type> resultType = {rewriter.getIndexType()};
-		TypeRange typeRange(resultType);
-		Location loc = tileMatMulOp.getLoc();
-		IntegerType i64Type = rewriter.getI64Type();
-		// FIX (2026-05-19) — gemmini-subspan-offset-dropped: when the memref
-		// operand comes from `hal.interface.binding.subspan` with a non-zero
-		// `byte_offset`, IREE's LLVMCPU lowering parks the byte_offset in the
-		// memref descriptor's offset slot via `fromStaticShape` and stores the
-		// raw binding base pointer (no offset) in `aligned_ptr`. Since the
-		// Gemmini path reads `aligned_ptr` via ExtractAlignedPointerAsIndex,
-		// it must re-apply the byte_offset by walking the def-use chain back
-		// to the subspan op. Without this, `mvin` reads bytes from rodata + 0
-		// instead of rodata + byte_offset for any `ReadOnly` (non-`Indirect`)
-		// binding — silently producing wrong matmul output for every
-		// non-first weight tensor (dronet's steer head, etc.).
-		auto applySubspanOffset = [&](Value extracted, Value origMemref) {
-			auto subspanOff = walkBackToSubspanByteOffset(origMemref);
-			if (!subspanOff)
-				return extracted;
-			// byte_offset is an index-typed SSA value (bytes). The existing
-			// static-layout addition below uses element-multiples, so we add
-			// the dynamic byte offset directly in bytes here.
-			return static_cast<Value>(
-				rewriter.create<arith::AddIOp>(loc, extracted, *subspanOff));
-		};
-		Value aArrayExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-				loc, typeRange, aArray);
-		aArrayExtractOp = applySubspanOffset(aArrayExtractOp, aArray);
-		if (aArrayLayout) {
-			Value offset = rewriter.create<arith::ConstantIndexOp>(
-				loc, aArrayLayout.getOffset() * sizeOfElemT);
-			aArrayExtractOp =
-				rewriter.create<arith::AddIOp>(loc, aArrayExtractOp, offset);
-		}
-		Value aArrayindexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, aArrayExtractOp);
-		Value bArrayExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-				loc, typeRange, bArray);
-		bArrayExtractOp = applySubspanOffset(bArrayExtractOp, bArray);
-		if (bArrayLayout) {
-			Value offset = rewriter.create<arith::ConstantIndexOp>(
-				loc, bArrayLayout.getOffset() * sizeOfElemT);
-			bArrayExtractOp =
-				rewriter.create<arith::AddIOp>(loc, bArrayExtractOp, offset);
-		}
-		Value bArrayindexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, bArrayExtractOp);
-		Value cArrayExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-				loc, typeRange, cArray);
-		cArrayExtractOp = applySubspanOffset(cArrayExtractOp, cArray);
-		if (cArrayLayout) {
-			Value offset = rewriter.create<arith::ConstantIndexOp>(
-				loc, cArrayLayout.getOffset() * sizeOfElemT);
-			cArrayExtractOp =
-				rewriter.create<arith::AddIOp>(loc, cArrayExtractOp, offset);
-		}
-		Value cArrayindexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, cArrayExtractOp);
-		Value dArrayExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-				loc, typeRange, dArray);
-		// D is typically a stack alloca (emptyD), not a binding. The walkback
-		// will gracefully return nullopt and applySubspanOffset is a no-op.
-		dArrayExtractOp = applySubspanOffset(dArrayExtractOp, dArray);
-		Value dArrayindexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, dArrayExtractOp);
+        Location loc = tileMatMulOp.getLoc();
+        IntegerType i64Type = rewriter.getI64Type();
+        // A workgroup tile is a view, not a packed allocation. Keep the
+        // physical row stride, and reject layouts the DMA cannot express.
+        auto rowStride = [](MemRefType type) -> FailureOr<int64_t> {
+          if (type.hasStaticShape() && type.getNumElements() == 0)
+            return int64_t(0);
+          SmallVector<int64_t> strides;
+          int64_t offset;
+          if (type.getRank() != 2 ||
+              failed(type.getStridesAndOffset(strides, offset)) ||
+              strides[1] != 1 || ShapedType::isDynamic(strides[0]) ||
+              strides[0] < 0)
+            return failure();
+          return strides[0];
+        };
+        auto aStride = rowStride(aArrayType), bStride = rowStride(bArrayType);
+        auto cStride = rowStride(cArrayType), dStride = rowStride(dArrayType);
+        if (failed(aStride) || failed(bStride) || failed(cStride) || failed(dStride))
+          return tileMatMulOp.emitOpError(
+              "requires static nonnegative row strides and unit inner strides");
+        auto address = [&](Value memref) {
+          return getElementAddress(memref, loc, rewriter);
+        };
+        Value aArrayindexCastOp = address(aArray);
+        Value bArrayindexCastOp = address(bArray);
+        Value cArrayindexCastOp = address(cArray);
+        Value dArrayindexCastOp = address(dArray);
 		// 2026-05-21 Bug A fix attempt: explicitly mask bit 63 of every
 		// mvin/mvout rs1 derivative. The chipyard Gemmini RTL's DMA address
 		// register does NOT mask bit 63 (LoadController.scala:102 +
@@ -1968,15 +2056,13 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 		}
 		llvm::ArrayRef<int64_t> aArrayShape = aArrayType.getShape();
 		llvm::ArrayRef<int64_t> bArrayShape = bArrayType.getShape();
-		llvm::ArrayRef<int64_t> cArrayShape = cArrayType.getShape();
-		llvm::ArrayRef<int64_t> dArrayShape = dArrayType.getShape();
 		size_t dimI = aArrayShape[0];
 		size_t dimK = aArrayShape[1];
 		size_t dimJ = bArrayShape[1];
-		size_t strideA = aArrayShape[1];
-		size_t strideB = bArrayShape[1];
-		size_t strideC = cArrayShape[1];
-		size_t strideD = dArrayShape[1];
+		size_t strideA = *aStride;
+		size_t strideB = *bStride;
+		size_t strideC = *cStride;
+		size_t strideD = *dStride;
 		scale_t aScaleFactor = tileMatMulOp.getAScaleFactor().convertToFloat();
 		scale_t bScaleFactor = tileMatMulOp.getBScaleFactor().convertToFloat();
 		scale_acc_t dScaleFactor =
@@ -2282,6 +2368,34 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 };
 
 class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
+	// Pixels from one output row to the next. Larger than the output width when
+	// the convolution writes into a slice of a padded buffer.
+	static FailureOr<int64_t> getOutputRowPitch(MemRefType type) {
+		SmallVector<int64_t> strides;
+		int64_t offset;
+		if (type.getRank() != 4 || type.getDimSize(0) != 1 ||
+			failed(type.getStridesAndOffset(strides, offset)) ||
+			strides[3] != 1 || strides[2] != type.getDimSize(3) ||
+			ShapedType::isDynamic(strides[1]) || strides[1] % strides[2] != 0)
+			return failure();
+		return strides[1] / strides[2];
+	}
+
+	// True when elements are packed in row-major order from the offset on.
+	static bool isPacked(MemRefType type) {
+		SmallVector<int64_t> strides;
+		int64_t offset;
+		if (!type.hasStaticShape() ||
+			failed(type.getStridesAndOffset(strides, offset)))
+			return false;
+		int64_t expected = 1;
+		for (int64_t i = type.getRank() - 1; i >= 0; --i) {
+			if (type.getDimSize(i) != 1 && strides[i] != expected)
+				return false;
+			expected *= type.getDimSize(i);
+		}
+		return true;
+	}
 
 	void gemminiLoopConvWs(int batchSize, int inDim, int inChannels,
 		int outChannels, int outDim, int poolOutDim, int stride, int padding,
@@ -2300,9 +2414,13 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 		uint64_t rs1 = (uint64_t)outChannels << 48 |
 			(uint64_t)inChannels << 32 | (uint64_t)inDim << 16 |
 			(uint64_t)batchSize;
+		// The hardware reads out_col_dim only to step the output address by row.
+		uint64_t outPitch = outDim;
+		if (noPool)
+			outPitch = *getOutputRowPitch(
+				cast<MemRefType>(tileConvOp.getOutput().getType()));
 		uint64_t rs2 = (uint64_t)padding << 56 | (uint64_t)stride << 48 |
-			(uint64_t)outDim << 32 | (uint64_t)poolOutDim << 16 |
-			(uint64_t)outDim;
+			outPitch << 32 | (uint64_t)poolOutDim << 16 | (uint64_t)outDim;
 		TypedAttr rs1Attr = rewriter.getI64IntegerAttr(rs1);
 		TypedAttr rs2Attr = rewriter.getI64IntegerAttr(rs2);
 		Value rs1Value = rewriter.create<arith::ConstantOp>(loc, rs1Attr);
@@ -2906,6 +3024,8 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 			inColDim + (inputDilation - 1) * (inColDim - 1);
 
 		int porowEnd = poolOutRowDim;
+		const int64_t outputRowPitch = *getOutputRowPitch(
+			cast<MemRefType>(tileConvOp.getOutput().getType()));
 
 		for (int b = 0; b < batchSize; b += batches) {
 			for (int porow = 0; porow < porowEnd; porow += porows) {
@@ -2930,7 +3050,7 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 										rewriter.getI64IntegerAttr(
 											((b * poolOutRowDim *
 													 poolOutColDim +
-												 porow * poolOutColDim +
+												 porow * outputRowPitch +
 												 pocol) *
 													outChannels +
 												poch) *
@@ -3250,24 +3370,21 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 		bool transWeight0132 = tileConvOp.getTransWeight0132();
 		Location loc = tileConvOp.getLoc();
 		IntegerType i64Type = rewriter.getI64Type();
-		Value inputExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(loc, input);
-		Value inputIndexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, inputExtractOp);
-		Value outputExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-				loc, output);
-		Value outputIndexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, outputExtractOp);
-		Value biasExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(loc, bias);
-		Value biasIndexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, biasExtractOp);
-		Value weightsExtractOp =
-			rewriter.create<memref::ExtractAlignedPointerAsIndexOp>(
-				loc, weights);
-		Value weightsIndexCastOp =
-			rewriter.create<arith::IndexCastOp>(loc, i64Type, weightsExtractOp);
+		auto outputType = cast<MemRefType>(output.getType());
+		auto outputPitch = getOutputRowPitch(outputType);
+		if (failed(outputPitch) || !isPacked(inputType) || !isPacked(biasType) ||
+			!isPacked(cast<MemRefType>(weights.getType())))
+			return tileConvOp.emitOpError(
+				"requires packed operands and a static output row pitch");
+		// Only the hardware loop takes a row pitch.
+		if (*outputPitch != outColDim &&
+			(poolSize != 0 || inRowDim != inColDim || outRowDim != outColDim))
+			return tileConvOp.emitOpError(
+				"padded output needs a square convolution without pooling");
+		Value inputIndexCastOp = getElementAddress(input, loc, rewriter);
+		Value outputIndexCastOp = getElementAddress(output, loc, rewriter);
+		Value biasIndexCastOp = getElementAddress(bias, loc, rewriter);
+		Value weightsIndexCastOp = getElementAddress(weights, loc, rewriter);
 		const bool noPool = poolSize == 0;
 		if (noPool) {
 			poolSize = 1;
@@ -3462,6 +3579,576 @@ void mlir::configureGemminiLegalizeForExportTarget(
 }
 
 //===----------------------------------------------------------------------===//
+// Elementwise i8 sums through the accumulator.
+//===----------------------------------------------------------------------===//
+
+namespace mlir::iree_compiler::Gemmini {
+
+static llvm::cl::opt<bool> clRoundResidualOperands(
+	"iree-gemmini-round-residual-operands",
+	llvm::cl::desc("Run rescaled int8 additions on Gemmini, which rounds each "
+				   "operand before adding. Results can differ by a few units in "
+				   "the last place from rounding once."),
+	llvm::cl::init(false));
+
+namespace {
+
+// sum(coeffs[i] * operand[i]) + constant, then rounded and clamped to [lo, hi].
+struct LinearValue {
+	SmallVector<double> coeffs;
+	double constant = 0;
+	double lo = -INFINITY, hi = INFINITY;
+	int64_t inexactOps = 0; // Float ops whose rounding Gemmini does not mirror.
+	bool scaled = false;	// Went through one f32 multiply.
+	bool rounded = false;
+
+	bool isConstant() const {
+		return llvm::all_of(coeffs, [](double c) { return c == 0; });
+	}
+	bool isClamped() const { return lo != -INFINITY || hi != INFINITY; }
+	std::pair<double, double> range() const {
+		double low = constant, high = constant;
+		for (double c : coeffs) {
+			low += std::min(c * -128, c * 127);
+			high += std::max(c * -128, c * 127);
+		}
+		return {std::min(std::max(low, lo), hi), std::min(std::max(high, lo), hi)};
+	}
+};
+
+static std::optional<LinearValue> combine(
+	const LinearValue &a, const LinearValue &b, double sign) {
+	if (a.isClamped() || b.isClamped() || a.rounded || b.rounded)
+		return std::nullopt;
+	LinearValue r = a;
+	for (auto [x, y] : llvm::zip_equal(r.coeffs, b.coeffs))
+		x += sign * y;
+	r.constant += sign * b.constant;
+	r.inexactOps += b.inexactOps + (a.scaled || b.scaled);
+	r.scaled |= b.scaled;
+	return r;
+}
+
+static std::optional<LinearValue> clampValue(
+	const LinearValue &a, const LinearValue &bound, bool isMax) {
+	bool settled = a.rounded || (!a.scaled && !a.inexactOps);
+	if (!bound.isConstant() || !settled)
+		return std::nullopt;
+	LinearValue r = a;
+	auto apply = [&](double x) {
+		return isMax ? std::max(x, bound.constant) : std::min(x, bound.constant);
+	};
+	r.lo = apply(r.lo);
+	r.hi = apply(r.hi);
+	return r;
+}
+
+static std::optional<LinearValue> evaluate(
+	Operation &op, ArrayRef<LinearValue> in, unsigned numOperands) {
+	if (isa<arith::ExtSIOp>(op))
+		return in[0];
+	if (isa<arith::ConstantOp>(op)) {
+		LinearValue r;
+		r.coeffs.assign(numOperands, 0);
+		APInt i;
+		APFloat f(0.0f);
+		if (matchPattern(op.getResult(0), m_ConstantInt(&i)))
+			r.constant = i.getSExtValue();
+		else if (op.getResult(0).getType().isF32() &&
+			matchPattern(op.getResult(0), m_ConstantFloat(&f)))
+			r.constant = f.convertToFloat();
+		else
+			return std::nullopt;
+		return r;
+	}
+	if (isa<arith::SIToFPOp>(op) && op.getResult(0).getType().isF32())
+		return in[0];
+	if (isa<arith::TruncIOp>(op)) {
+		auto [low, high] = in[0].range();
+		int64_t width = op.getResult(0).getType().getIntOrFloatBitWidth();
+		return low >= llvm::minIntN(width) && high <= llvm::maxIntN(width)
+			? std::optional(in[0])
+			: std::nullopt;
+	}
+	if (isa<arith::FPToSIOp>(op)) {
+		auto [low, high] = in[0].range();
+		int64_t width = op.getResult(0).getType().getIntOrFloatBitWidth();
+		return in[0].rounded && low >= llvm::minIntN(width) &&
+				high <= llvm::maxIntN(width)
+			? std::optional(in[0])
+			: std::nullopt;
+	}
+	if (isa<arith::AddIOp>(op))
+		return combine(in[0], in[1], 1);
+	if (isa<arith::SubIOp>(op))
+		return combine(in[0], in[1], -1);
+	if (isa<arith::AddFOp>(op)) {
+		if (in[1].isConstant() && in[1].constant == 0)
+			return in[0];
+		return combine(in[0], in[1], 1);
+	}
+	if (isa<math::RoundEvenOp>(op)) {
+		LinearValue r = in[0];
+		r.rounded = true;
+		return r;
+	}
+	if (isa<arith::MaxSIOp, arith::MaximumFOp>(op))
+		return clampValue(in[0], in[1], /*isMax=*/true);
+	if (isa<arith::MinSIOp, arith::MinimumFOp>(op))
+		return clampValue(in[0], in[1], /*isMax=*/false);
+	if (isa<arith::MulIOp, arith::MulFOp, arith::DivFOp>(op)) {
+		bool divide = isa<arith::DivFOp>(op), isFloat = !isa<arith::MulIOp>(op);
+		unsigned c = !divide && in[0].isConstant() ? 0 : 1;
+		LinearValue r = in[1 - c];
+		if (!in[c].isConstant() || r.isClamped() || r.rounded ||
+			(divide && in[c].constant == 0))
+			return std::nullopt;
+		double k = divide ? 1.0 / in[c].constant : in[c].constant;
+		for (double &x : r.coeffs)
+			x *= k;
+		r.constant *= k;
+		if (isFloat) {
+			bool mirrored = !divide || static_cast<float>(k) == k;
+			r.inexactOps += r.scaled || !mirrored;
+			r.scaled = true;
+		}
+		return r;
+	}
+	return std::nullopt;
+}
+
+} // namespace
+
+// Constants defined outside the body are read on demand.
+static std::optional<LinearValue> getOrEvaluate(
+	Value value, const DenseMap<Value, LinearValue> &values, unsigned numOperands) {
+	auto it = values.find(value);
+	if (it != values.end())
+		return it->second;
+	auto constant = value.getDefiningOp<arith::ConstantOp>();
+	return constant ? evaluate(*constant, {}, numOperands) : std::nullopt;
+}
+
+std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op) {
+	if (op.getNumDpsInits() != 1 || op.hasDynamicShape() ||
+		op.getNumLoops() == 0 || op.getNumLoops() != op.getNumParallelLoops())
+		return std::nullopt;
+	Block &body = *op.getBody();
+	unsigned n = body.getNumArguments();
+	DenseMap<Value, LinearValue> values;
+	for (OpOperand &operand : op->getOpOperands()) {
+		BlockArgument arg = body.getArgument(operand.getOperandNumber());
+		if (arg.use_empty())
+			continue;
+		if (!arg.getType().isInteger(8) ||
+			!op.getMatchingIndexingMap(&operand).isIdentity())
+			return std::nullopt;
+		LinearValue v;
+		v.coeffs.assign(n, 0);
+		v.coeffs[operand.getOperandNumber()] = 1;
+		values[arg] = v;
+	}
+	if (!op.getIndexingMapsArray().back().isIdentity())
+		return std::nullopt;
+
+	DenseMap<Value, arith::CmpIOp> greater;
+	for (Operation &inner : body.without_terminator()) {
+		SmallVector<LinearValue> in;
+		if (auto cmp = dyn_cast<arith::CmpIOp>(inner)) {
+			if (cmp.getPredicate() != arith::CmpIPredicate::sgt)
+				return std::nullopt;
+			greater[cmp.getResult()] = cmp;
+			continue;
+		}
+		std::optional<LinearValue> result;
+		if (auto select = dyn_cast<arith::SelectOp>(inner)) {
+			// a > b ? a : b
+			auto cmp = greater.lookup(select.getCondition());
+			if (!cmp || cmp.getLhs() != select.getTrueValue() ||
+				cmp.getRhs() != select.getFalseValue())
+				return std::nullopt;
+			auto a = getOrEvaluate(cmp.getLhs(), values, n);
+			auto b = getOrEvaluate(cmp.getRhs(), values, n);
+			if (a && b)
+				result = clampValue(*a, *b, /*isMax=*/true);
+		} else {
+			for (Value operand : inner.getOperands()) {
+				auto v = getOrEvaluate(operand, values, n);
+				if (!v)
+					return std::nullopt;
+				in.push_back(*v);
+			}
+			if (inner.getNumResults() != 1)
+				return std::nullopt;
+			result = evaluate(inner, in, n);
+		}
+		if (!result)
+			return std::nullopt;
+		values[inner.getResult(0)] = *result;
+	}
+
+	Value yielded = body.getTerminator()->getOperand(0);
+	auto total = getOrEvaluate(yielded, values, n);
+	if (!total || total->isConstant() || isa<BlockArgument>(yielded))
+		return std::nullopt;
+	Int8Sum plan;
+	plan.widen = yielded.getType().isInteger(32);
+	if (!plan.widen && !yielded.getType().isInteger(8))
+		return std::nullopt;
+
+	// The i8 store saturates and can apply ReLU. The i32 store does neither.
+	double low = total->constant, high = total->constant;
+	for (double c : total->coeffs) {
+		low += std::min(c * -128, c * 127);
+		high += std::max(c * -128, c * 127);
+	}
+	if (plan.widen && ((total->lo > low) || (total->hi < high)))
+		return std::nullopt;
+	if (!plan.widen) {
+		plan.relu = total->lo == 0 && low < 0;
+		if ((total->lo > low && total->lo != 0 && total->lo != -128) ||
+			(total->hi < high && total->hi != 127))
+			return std::nullopt;
+	}
+
+	auto isInteger = [](double c) { return c == std::trunc(c); };
+	SmallVector<int64_t> used;
+	for (auto [i, c] : llvm::enumerate(total->coeffs))
+		if (c != 0)
+			used.push_back(i);
+	bool integral = !total->inexactOps && isInteger(total->constant) &&
+		llvm::all_of(total->coeffs, isInteger);
+	double single = total->coeffs[used.front()];
+	if (used.size() == 1 && !plan.widen && !total->inexactOps &&
+		total->constant == 0 && (integral || total->rounded)) {
+		// Saturating the scaled load and then the store clamps to the same i8.
+		plan.loads.push_back({used.front(), static_cast<float>(single)});
+	} else if (integral) {
+		// Loading -x saturates 128 to 127. This scale adds the missing 1, since
+		// it rounds to 1 for x = -128 and to 0 for every other i8.
+		constexpr float kMinInt8Carry = -0x1.00001p-8f;
+		for (int64_t i : used) {
+			int64_t c = total->coeffs[i], count = std::abs(c);
+			plan.loads.push_back({i, c < 0 ? -1.0f : 1.0f, count});
+			if (c < 0)
+				plan.loads.push_back({i, kMinInt8Carry, count});
+		}
+		plan.constant = total->constant;
+		if (plan.constant != 0)
+			plan.loads.push_back({Int8Sum::kConstant, 1.0f});
+	} else if (clRoundResidualOperands && total->rounded && !plan.widen &&
+		total->constant == 0) {
+		// Keep every load scale at most 1 so that no operand saturates.
+		double largest = 1;
+		for (int64_t i : used)
+			largest = std::max(largest, std::abs(total->coeffs[i]));
+		plan.storeScale = largest;
+		for (int64_t i : used)
+			plan.loads.push_back(
+				{i, static_cast<float>(total->coeffs[i] / largest)});
+	} else {
+		return std::nullopt;
+	}
+	// Each load needs its own configuration slot, of which Gemmini has three.
+	if (plan.loads.size() > 3 || plan.constant < -128 || plan.constant > 127 ||
+		llvm::any_of(plan.loads, [](auto &load) { return load.repeat > 4; }))
+		return std::nullopt;
+	return plan;
+}
+
+bool isStandaloneInt8Sum(linalg::GenericOp op) {
+	return matchInt8Sum(op) &&
+		llvm::none_of(op.getDpsInputs(), [](Value input) {
+			while (Operation *def = input.getDefiningOp()) {
+				if (!isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp>(def))
+					return isa<linalg::LinalgOp>(def);
+				input = def->getOperand(0);
+			}
+			return false;
+		});
+}
+
+namespace {
+
+// Runs `body(offset, size)` over [0, total) in steps of `step`, with one static
+// size for the loop and another for the remainder.
+static void forEachChunk(OpBuilder &b, Location loc, int64_t total, int64_t step,
+	function_ref<void(OpBuilder &, Value, int64_t)> body) {
+	auto index = [&](int64_t v) {
+		return b.create<arith::ConstantIndexOp>(loc, v).getResult();
+	};
+	int64_t whole = total / step * step;
+	if (whole == step) {
+		body(b, index(0), step);
+	} else if (whole > 0) {
+		auto loop =
+			b.create<scf::ForOp>(loc, index(0), index(whole), index(step));
+		OpBuilder inner = OpBuilder::atBlockTerminator(loop.getBody());
+		body(inner, loop.getInductionVar(), step);
+	}
+	if (whole < total)
+		body(b, index(whole), total - whole);
+}
+
+struct Int8SumEmitter {
+	Location loc;
+	const Int8Sum &plan;
+	int64_t dim, addrLen, accRows;
+
+	struct Buffer {
+		Value address; // i64
+		SmallVector<int64_t> strides; // Elements, one per loop.
+		int64_t rowStride = 0;
+		int64_t bytes = 1;
+	};
+
+	LogicalResult emit(OpBuilder &b, linalg::GenericOp op);
+
+  private:
+	int64_t blocks() const {
+		return plan.widen ? 1 : std::max<int64_t>(1, std::min<int64_t>(4, MAX_BYTES / dim));
+	}
+	Value constant(OpBuilder &b, uint64_t v) {
+		return b.create<arith::ConstantOp>(
+			loc, b.getI64IntegerAttr(static_cast<int64_t>(v)));
+	}
+	Value advance(OpBuilder &b, Value address, Value index, int64_t bytes) {
+		if (bytes == 0)
+			return address;
+		Value i = b.create<arith::IndexCastOp>(loc, b.getI64Type(), index);
+		return b.create<arith::AddIOp>(
+			loc, address, b.create<arith::MulIOp>(loc, i, constant(b, bytes)));
+	}
+	uint64_t local(uint64_t rows, uint64_t cols, uint32_t address) {
+		return rows << (addrLen + 16) | cols << addrLen | address;
+	}
+	void configure(OpBuilder &b, ArrayRef<Buffer> buffers);
+	void emitPanel(
+		OpBuilder &b, ArrayRef<Buffer> buffers, int64_t rows, int64_t cols);
+};
+
+// `buffers` holds one entry per load, then the output.
+void Int8SumEmitter::configure(OpBuilder &b, ArrayRef<Buffer> buffers) {
+	const Buffer &out = buffers.back();
+	b.create<ConfigIntrOp>(loc,
+		constant(b, (uint64_t)(plan.relu ? RELU : NO_ACTIVATION) << 2 | CONFIG_ST),
+		constant(b,
+			(uint64_t)acc_scale_t_to_acc_scale_t_bits(plan.storeScale) << 32 |
+				(uint32_t)(out.rowStride * out.bytes)));
+	for (auto [id, load] : llvm::enumerate(plan.loads))
+		b.create<ConfigIntrOp>(loc,
+			constant(b,
+				(uint64_t)scale_t_to_scale_t_bits(load.scale) << 32 |
+					(uint64_t)dim << 16 | 1 << 8 | id << 3 |
+					/*shrunk=*/1 << 2 | CONFIG_LD),
+			constant(b, buffers[id].rowStride));
+}
+
+void Int8SumEmitter::emitPanel(
+	OpBuilder &b, ArrayRef<Buffer> buffers, int64_t rows, int64_t cols) {
+	constexpr uint32_t kAccumulator = 1u << 31, kAdd = 1u << 30, kFull = 1u << 29;
+	int64_t blockRows = blocks() * dim;
+	int64_t loadCount = 0;
+	for (const Int8Sum::Load &load : plan.loads)
+		loadCount += load.repeat;
+	// Gemmini may finish a later load first, even when both write the same
+	// accumulator rows. A fence separates the overwriting loads from the
+	// accumulating ones, so use the whole accumulator per fence.
+	bool ordered = loadCount > 1;
+	int64_t slots = ordered ? accRows / blockRows
+							: std::min<int64_t>(4, accRows / 2 / blockRows);
+	int64_t unroll = std::max<int64_t>(1, std::min<int64_t>(16, slots));
+	forEachChunk(b, loc, cols, blockRows, [&](OpBuilder &b, Value c, int64_t w) {
+		SmallVector<Value> columns;
+		for (const Buffer &buffer : buffers)
+			columns.push_back(advance(b, buffer.address, c,
+				buffer.strides.empty() ? 0 : buffer.bytes));
+		forEachChunk(b, loc, rows, unroll * dim,
+			[&](OpBuilder &b, Value r, int64_t h) {
+				SmallVector<Value> base;
+				for (auto [buffer, column] : llvm::zip_equal(buffers, columns))
+					base.push_back(
+						advance(b, column, r, buffer.rowStride * buffer.bytes));
+				auto forEachSlot = [&](auto body) {
+					for (int64_t u = 0; u < h; u += dim) {
+						auto at = [&](unsigned i) -> Value {
+							int64_t skip =
+								u * buffers[i].rowStride * buffers[i].bytes;
+							return skip == 0
+								? base[i]
+								: b.create<arith::AddIOp>(
+									  loc, base[i], constant(b, skip));
+						};
+						body(at, std::min(dim, h - u),
+							kAccumulator | (uint32_t)(u * blocks()));
+					}
+				};
+				auto load = [&](unsigned id, Value address, Value target) {
+					if (id == 0)
+						b.create<MvinIntrOp>(loc, address, target);
+					else if (id == 1)
+						b.create<Mvin2IntrOp>(loc, address, target);
+					else
+						b.create<Mvin3IntrOp>(loc, address, target);
+				};
+				forEachSlot([&](auto at, int64_t height, uint32_t slot) {
+					load(0, at(0), constant(b, local(height, w, slot)));
+				});
+				if (ordered)
+					insertFence(loc, b);
+				forEachSlot([&](auto at, int64_t height, uint32_t slot) {
+					for (auto [id, entry] : llvm::enumerate(plan.loads)) {
+						int64_t repeat = entry.repeat - (id == 0 ? 1 : 0);
+						if (repeat == 0)
+							continue;
+						Value address = at(id);
+						Value target =
+							constant(b, local(height, w, slot | kAdd));
+						for (int64_t k = 0; k < repeat; ++k)
+							load(id, address, target);
+					}
+					b.create<MvoutIntrOp>(loc, at(buffers.size() - 1),
+						constant(b,
+							local(height, w, plan.widen ? slot | kFull : slot)));
+				});
+			});
+	});
+}
+
+LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
+	SmallVector<int64_t> shape;
+	SmallVector<unsigned> loops;
+	for (auto [i, size] : llvm::enumerate(op.getStaticLoopRanges()))
+		if (size != 1) {
+			shape.push_back(size);
+			loops.push_back(i);
+		}
+	if (shape.empty()) {
+		shape.push_back(1);
+		loops.push_back(0);
+	}
+
+	SmallVector<Buffer> buffers;
+	auto addBuffer = [&](Value memref) -> LogicalResult {
+		auto type = dyn_cast<MemRefType>(memref.getType());
+		SmallVector<int64_t> strides;
+		int64_t offset;
+		if (!type || failed(type.getStridesAndOffset(strides, offset)))
+			return failure();
+		Buffer buffer;
+		buffer.bytes = type.getElementTypeBitWidth() / 8;
+		for (unsigned loop : loops) {
+			if (ShapedType::isDynamic(strides[loop]))
+				return failure();
+			buffer.strides.push_back(strides[loop]);
+		}
+		if (shape.back() != 1 && buffer.strides.back() != 1)
+			return failure();
+		buffer.address = memref;
+		buffers.push_back(buffer);
+		return success();
+	};
+	for (const Int8Sum::Load &load : plan.loads) {
+		if (load.operand == Int8Sum::kConstant)
+			buffers.emplace_back();
+		else if (failed(addBuffer(op->getOperand(load.operand))))
+			return failure();
+	}
+	if (failed(addBuffer(op.getDpsInits()[0])))
+		return failure();
+
+	for (auto [i, buffer] : llvm::enumerate(buffers)) {
+		if (!buffer.address) {
+			auto type = MemRefType::get({blocks() * dim}, b.getI8Type());
+			buffer.address = b.create<memref::AllocaOp>(loc, type);
+			Value fill = b.create<arith::ConstantOp>(
+				loc, b.getI8IntegerAttr(static_cast<int8_t>(plan.constant)));
+			auto index = [&](int64_t v) {
+				return b.create<arith::ConstantIndexOp>(loc, v).getResult();
+			};
+			auto loop = b.create<scf::ForOp>(
+				loc, index(0), index(type.getDimSize(0)), index(1));
+			OpBuilder inner = OpBuilder::atBlockTerminator(loop.getBody());
+			inner.create<memref::StoreOp>(
+				loc, fill, buffer.address, loop.getInductionVar());
+		}
+		// The DMA does not mask bit 63, which the pointer lowering can set.
+		buffer.address = b.create<arith::AndIOp>(loc,
+			getElementAddress(buffer.address, loc, b),
+			constant(b, 0x7FFFFFFFFFFFFFFFULL));
+	}
+
+	// Merge trailing loops that are contiguous in every buffer.
+	int64_t cols = shape.pop_back_val();
+	auto contiguous = [&](const Buffer &buffer) {
+		return buffer.strides.empty() ||
+			buffer.strides[shape.size() - 1] == cols;
+	};
+	while (!shape.empty() && llvm::all_of(buffers, contiguous))
+		cols *= shape.pop_back_val();
+
+	insertFence(loc, b);
+	if (shape.empty()) {
+		int64_t width = blocks() * dim, whole = cols / width * width;
+		for (Buffer &buffer : buffers)
+			buffer.rowStride = buffer.strides.empty() ? 0 : width;
+		configure(b, buffers);
+		if (whole)
+			emitPanel(b, buffers, whole / width, width);
+		if (whole < cols) {
+			Value skip = b.create<arith::ConstantIndexOp>(loc, whole);
+			for (Buffer &buffer : buffers)
+				buffer.address = advance(b, buffer.address, skip,
+					buffer.strides.empty() ? 0 : buffer.bytes);
+			emitPanel(b, buffers, 1, cols - whole);
+		}
+	} else {
+		int64_t rows = shape.pop_back_val();
+		for (Buffer &buffer : buffers)
+			buffer.rowStride =
+				buffer.strides.empty() ? 0 : buffer.strides[shape.size()];
+		configure(b, buffers);
+		OpBuilder inner = b;
+		for (auto [i, size] : llvm::enumerate(shape)) {
+			auto index = [&](int64_t v) {
+				return inner.create<arith::ConstantIndexOp>(loc, v).getResult();
+			};
+			auto loop = inner.create<scf::ForOp>(
+				loc, index(0), index(size), index(1));
+			inner = OpBuilder::atBlockTerminator(loop.getBody());
+			for (Buffer &buffer : buffers)
+				buffer.address =
+					advance(inner, buffer.address, loop.getInductionVar(),
+						buffer.strides.empty() ? 0
+											   : buffer.strides[i] * buffer.bytes);
+		}
+		emitPanel(inner, buffers, rows, cols);
+	}
+	insertFence(loc, b);
+	return success();
+}
+
+static void lowerInt8Sums(
+	FunctionOpInterface func, int64_t dim, int64_t addrLen, int64_t accRows) {
+	SmallVector<linalg::GenericOp> generics;
+	func.walk([&](linalg::GenericOp op) {
+		if (op.hasPureBufferSemantics())
+			generics.push_back(op);
+	});
+	for (linalg::GenericOp op : generics) {
+		std::optional<Int8Sum> plan = matchInt8Sum(op);
+		OpBuilder builder(op);
+		if (plan &&
+			succeeded(Int8SumEmitter{op.getLoc(), *plan, dim, addrLen, accRows}
+						  .emit(builder, op)))
+			op.erase();
+	}
+}
+
+} // namespace
+} // namespace mlir::iree_compiler::Gemmini
+
+//===----------------------------------------------------------------------===//
 // Pass wrapper exposing the populate/configure helpers above as a plain
 // FunctionOpInterface pass so it can be plugged into the Gemmini compiler
 // pipeline alongside the recovery passes.
@@ -3503,7 +4190,15 @@ struct GemminiLegalizeForLLVMExportPass final
 		this->dispatchDebug = transformOpts.target.dispatchDebug;
 	}
 
+  void getDependentDialects(DialectRegistry &registry) const override {
+    Base::getDependentDialects(registry);
+    registry.insert<mlir::iree_compiler::IREE::Codegen::IREECodegenDialect>();
+  }
+
 	void runOnOperation() override {
+		// See LowerTileToISA: this pass also runs from a textual executable
+		// pipeline, potentially in a fresh worker MLIRContext.
+		getContext().getOrLoadDialect<GemminiDialect>();
 		auto func = getOperation();
 		MLIRContext *ctx = &getContext();
 
@@ -3536,6 +4231,9 @@ struct GemminiLegalizeForLLVMExportPass final
 			this->accRows.getValue(), this->bankRows.getValue(), sizeOfElemT,
 			sizeOfAccT, this->mxFormat.getValue(), clampSingleBlockMvin,
 			useLoopWs, dispatchDebug);
+
+		lowerInt8Sums(func, this->dim.getValue(), this->addrLen.getValue(),
+			this->accRows.getValue());
 
 		LLVMConversionTarget target(*ctx);
 		configureGemminiLegalizeForExportTarget(target);

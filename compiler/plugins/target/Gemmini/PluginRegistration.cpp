@@ -51,6 +51,16 @@ struct GemminiSession : public PluginSession<GemminiSession, GemminiOptions,
 		merlin::registerGemminiDialectTranslation(registry);
 	}
 
+	LogicalResult onActivate() override {
+		// The native codegen pipeline is materialized dynamically from an
+		// iree_codegen.pass_pipeline attribute, after normal pass dependency
+		// collection. Load the dialect while plugin activation still occurs
+		// outside the pass manager so dispatch workers may safely construct
+		// gemmini.* operations.
+		context->getOrLoadDialect<Gemmini::GemminiDialect>();
+		return success();
+	}
+
 	void extendPostGlobalOptimizationPassPipeline(
 		OpPassManager &passManager) override {
 		if (!options.enable)

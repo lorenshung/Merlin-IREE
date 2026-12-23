@@ -24,17 +24,27 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "mlir/IR/Dominance.h"
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include <cmath>
+#include <functional>
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiOps.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Transforms.h"
+#include "iree/compiler/Dialect/HAL/IR/HALOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/ViewLikeInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 using namespace mlir;
@@ -45,6 +55,305 @@ namespace mlir::iree_compiler::Gemmini {
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h.inc"
 
 namespace {
+
+// True when `quant` is fptosi(min(max(roundeven(sitofp(source)) + 0, -128), 127))
+// on an i8 source. Every i8 value is an exact f32 integer inside the clamp, so
+// the chain returns its input.
+static bool isIdentityRequant(arith::FPToSIOp quant, Value source) {
+	auto isConstant = [](Value value, double expected) {
+		FloatAttr attr;
+		return matchPattern(value, m_Constant(&attr)) &&
+			attr.getValueAsDouble() == expected;
+	};
+	auto minF = quant.getIn().getDefiningOp<arith::MinimumFOp>();
+	if (!minF || !isConstant(minF.getRhs(), 127.0))
+		return false;
+	auto maxF = minF.getLhs().getDefiningOp<arith::MaximumFOp>();
+	if (!maxF || !isConstant(maxF.getRhs(), -128.0))
+		return false;
+	auto add = maxF.getLhs().getDefiningOp<arith::AddFOp>();
+	if (!add || !isConstant(add.getRhs(), 0.0))
+		return false;
+	auto round = add.getLhs().getDefiningOp<math::RoundEvenOp>();
+	if (!round)
+		return false;
+	auto cast = round.getOperand().getDefiningOp<arith::SIToFPOp>();
+	return cast && cast.getIn() == source && source.getType().isInteger(8) &&
+		quant.getType().isInteger(8);
+}
+
+// Returns x when `value` is x > 0 ? x : 0, and null otherwise.
+static Value matchReluSource(Value value) {
+	auto select = value.getDefiningOp<arith::SelectOp>();
+	auto compare = select ? select.getCondition().getDefiningOp<arith::CmpIOp>()
+						  : nullptr;
+	if (!compare || compare.getPredicate() != arith::CmpIPredicate::sgt ||
+		compare.getLhs() != select.getTrueValue() ||
+		!matchPattern(compare.getRhs(), m_Zero()) ||
+		!matchPattern(select.getFalseValue(), m_Zero()))
+		return nullptr;
+	return select.getTrueValue();
+}
+
+struct FoldIdentityRequant final : OpRewritePattern<arith::FPToSIOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		arith::FPToSIOp op, PatternRewriter &rewriter) const override {
+		auto minF = op.getIn().getDefiningOp<arith::MinimumFOp>();
+		auto maxF = minF ? minF.getLhs().getDefiningOp<arith::MaximumFOp>()
+						 : nullptr;
+		auto add = maxF ? maxF.getLhs().getDefiningOp<arith::AddFOp>() : nullptr;
+		auto round =
+			add ? add.getLhs().getDefiningOp<math::RoundEvenOp>() : nullptr;
+		auto cast =
+			round ? round.getOperand().getDefiningOp<arith::SIToFPOp>() : nullptr;
+		if (!cast || !isIdentityRequant(op, cast.getIn()))
+			return failure();
+		rewriter.replaceOp(op, cast.getIn());
+		return success();
+	}
+};
+
+// Collects the i8 values that `value` is computed from, looking through scalar
+// ops. A subexpression with a non-i8 input contributes its nearest i8 result.
+static bool collectInt8Leaves(
+	Value value, Block *body, llvm::SmallSetVector<Value, 2> &leaves) {
+	Operation *def = value.getDefiningOp();
+	bool isInt8 = value.getType().isSignlessInteger(8);
+	if (!def || def->getBlock() != body) {
+		if (matchPattern(value, m_Constant()))
+			return true;
+		if (!isInt8 || value.getParentBlock() != body)
+			return false;
+		leaves.insert(value);
+		return true;
+	}
+	llvm::SmallSetVector<Value, 2> inner = leaves;
+	if (llvm::all_of(def->getOperands(),
+			[&](Value v) { return collectInt8Leaves(v, body, inner); })) {
+		leaves = std::move(inner);
+		return true;
+	}
+	if (isInt8)
+		leaves.insert(value);
+	return isInt8;
+}
+
+// Evaluates `value` for the leaf values already in `known`, with the f32
+// arithmetic the target would use. Returns nullopt for an op outside the
+// quantize/dequantize vocabulary or a non-finite intermediate.
+static std::optional<float> evaluateScalar(
+	Value value, llvm::SmallDenseMap<Value, float> &known) {
+	if (auto it = known.find(value); it != known.end())
+		return it->second;
+	Attribute constant;
+	std::optional<float> result;
+	if (matchPattern(value, m_Constant(&constant))) {
+		if (auto f = dyn_cast<FloatAttr>(constant); f && f.getType().isF32())
+			result = f.getValue().convertToFloat();
+		else if (auto i = dyn_cast<IntegerAttr>(constant))
+			result = static_cast<float>(i.getInt());
+	} else if (Operation *op = value.getDefiningOp()) {
+		SmallVector<float, 3> in;
+		for (Value operand : op->getOperands()) {
+			std::optional<float> v = evaluateScalar(operand, known);
+			if (!v)
+				return std::nullopt;
+			in.push_back(*v);
+		}
+		bool toF32 = value.getType().isF32();
+		if (isa<arith::SIToFPOp>(op) && toF32)
+			result = in[0];
+		else if (isa<arith::MulFOp>(op) && toF32)
+			result = in[0] * in[1];
+		else if (isa<arith::DivFOp>(op) && toF32)
+			result = in[0] / in[1];
+		else if (isa<arith::AddFOp>(op) && toF32)
+			result = in[0] + in[1];
+		else if (isa<arith::MaximumFOp>(op) && toF32)
+			result = std::max(in[0], in[1]);
+		else if (isa<arith::MinimumFOp>(op) && toF32)
+			result = std::min(in[0], in[1]);
+		else if (isa<math::RoundEvenOp>(op) && toF32)
+			result = std::nearbyintf(in[0]);
+		else if (isa<arith::FPToSIOp>(op) && value.getType().isInteger(8) &&
+			in[0] >= -128.0f && in[0] < 128.0f)
+			result = std::trunc(in[0]);
+		else if (auto cmp = dyn_cast<arith::CmpIOp>(op);
+				 cmp && cmp.getPredicate() == arith::CmpIPredicate::sgt)
+			result = in[0] > in[1] ? 1.0f : 0.0f;
+		else if (isa<arith::SelectOp>(op))
+			result = in[0] != 0.0f ? in[1] : in[2];
+	}
+	if (!result || !std::isfinite(*result))
+		return std::nullopt;
+	known[value] = *result;
+	return result;
+}
+
+// Replaces f32 requantization of one or two i8 values with a table of all its
+// results: the shortcut additions of ResNet-50 otherwise spend a division and a
+// rounding per element on the scalar core. Every entry is computed with the same
+// f32 operations, so the result does not change.
+struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp op, PatternRewriter &rewriter) const override {
+		auto outType = dyn_cast<MemRefType>(op.getDpsInits()[0].getType());
+		if (!op.hasPureBufferSemantics() || op.getNumDpsInits() != 1 ||
+			op.getNumParallelLoops() != op.getNumLoops() || !outType ||
+			!outType.hasStaticShape() || !outType.getElementType().isInteger(8))
+			return failure();
+		Block *body = op.getBody();
+		Value yielded = body->getTerminator()->getOperand(0);
+		if (!yielded.getDefiningOp())
+			return failure();
+		llvm::SmallSetVector<Value, 2> leaves;
+		if (!collectInt8Leaves(yielded, body, leaves) || leaves.empty() ||
+			leaves.size() > 2 || leaves.contains(yielded))
+			return failure();
+		// Only divisions make the scalar form slower than two loads.
+		int64_t entries = leaves.size() == 1 ? 256 : 65536;
+		if (outType.getNumElements() < entries ||
+			llvm::none_of(*body, [](Operation &o) { return isa<arith::DivFOp>(o); }))
+			return failure();
+
+		// The table index is the leaves' bytes, first leaf high.
+		SmallVector<int8_t> table(entries);
+		for (int64_t i = 0; i < entries; ++i) {
+			llvm::SmallDenseMap<Value, float> known;
+			known[leaves.back()] = static_cast<int8_t>(i & 255);
+			if (leaves.size() == 2)
+				known[leaves[0]] = static_cast<int8_t>(i >> 8);
+			std::optional<float> result = evaluateScalar(yielded, known);
+			if (!result)
+				return failure();
+			table[i] = static_cast<int8_t>(*result);
+		}
+
+		// A dispatch module holds this one function, so nothing else touches it.
+		auto module = op->getParentOfType<ModuleOp>();
+		SymbolTable symbols(module);
+		Location loc = op.getLoc();
+		auto tableType = MemRefType::get({entries}, rewriter.getI8Type());
+		auto data = DenseElementsAttr::get(
+			RankedTensorType::get({entries}, rewriter.getI8Type()),
+			ArrayRef<int8_t>(table));
+		OpBuilder moduleBuilder(module.getContext());
+		auto global = moduleBuilder.create<memref::GlobalOp>(loc,
+			"int8_epilogue_table", moduleBuilder.getStringAttr("private"),
+			tableType, data, /*constant=*/true, /*alignment=*/IntegerAttr());
+		symbols.insert(global, module.getBody()->begin());
+
+		rewriter.setInsertionPoint(op);
+		Value base = rewriter.create<memref::GetGlobalOp>(
+			loc, tableType, global.getSymName());
+		rewriter.setInsertionPoint(body->getTerminator());
+		Value index;
+		for (Value leaf : leaves) {
+			Value byte = rewriter.create<arith::IndexCastUIOp>(
+				loc, rewriter.getIndexType(), leaf);
+			if (index) {
+				Value scale = rewriter.create<arith::ConstantIndexOp>(loc, 256);
+				index = rewriter.create<arith::AddIOp>(loc,
+					rewriter.create<arith::MulIOp>(loc, index, scale), byte);
+			} else {
+				index = byte;
+			}
+		}
+		Value entry = rewriter.create<memref::LoadOp>(loc, base, index);
+		rewriter.modifyOpInPlace(body->getTerminator(),
+			[&] { body->getTerminator()->setOperand(0, entry); });
+		return success();
+	}
+};
+
+// Returns the fill that zeroes `out` for `matmul`, if nothing between the two can
+// touch memory. Loading those zeros as D costs a full-width mvin per output.
+static linalg::FillOp findZeroInitializer(linalg::MatmulOp matmul, Value out) {
+	for (Operation *prev = matmul->getPrevNode(); prev;
+		prev = prev->getPrevNode()) {
+		if (auto fill = dyn_cast<linalg::FillOp>(prev)) {
+			if (fill.getOutputs()[0] != out ||
+				!matchPattern(fill.getInputs()[0], m_Zero()))
+				return nullptr;
+			return fill;
+		}
+		if (!isMemoryEffectFree(prev))
+			return nullptr;
+	}
+	return nullptr;
+}
+
+static std::optional<int64_t> getBindingOrdinal(Value value, bool &readOnly) {
+	while (auto view = value.getDefiningOp<ViewLikeOpInterface>())
+		value = view.getViewSource();
+	auto binding = value.getDefiningOp<
+		mlir::iree_compiler::IREE::HAL::InterfaceBindingSubspanOp>();
+	if (!binding)
+		return std::nullopt;
+	readOnly = bitEnumContainsAll(
+		binding.getLayout().getBinding(binding.getBinding()).getFlags(),
+		mlir::iree_compiler::IREE::HAL::DescriptorFlags::ReadOnly);
+	return binding.getBinding().getZExtValue();
+}
+
+// The buffer that receives the matmul's folded i8 store when a software epilogue
+// still has to run. The epilogue's own result buffer works, with no temporary,
+// when it is an i8 buffer of the same shape that no other epilogue input can alias.
+static Value getInPlaceEpilogueBuffer(
+	linalg::GenericOp epilogue, Value acc, MemRefType accType) {
+	Value out = epilogue.getDpsInits()[0];
+	auto outType = dyn_cast<MemRefType>(out.getType());
+	if (!outType || !outType.getElementType().isSignlessInteger(8) ||
+		outType.getShape() != accType.getShape() ||
+		!epilogue.getIndexingMapsArray().back().isIdentity())
+		return nullptr;
+	bool outReadOnly = false;
+	auto outBinding = getBindingOrdinal(out, outReadOnly);
+	if (!outBinding || outReadOnly)
+		return nullptr;
+	for (Value input : epilogue.getDpsInputs()) {
+		if (input == acc)
+			continue;
+		bool inputReadOnly = false;
+		auto inputBinding = getBindingOrdinal(input, inputReadOnly);
+		if (!inputBinding || !inputReadOnly || *inputBinding == *outBinding)
+			return nullptr;
+	}
+	return out;
+}
+
+// Returns true when a matmul's output/initializer is supplied by its caller or
+// by a HAL binding. Such buffers contain live accumulator data (most notably a
+// bias broadcast produced by an earlier dispatch) and must be passed to
+// Gemmini as D. Fresh local allocas are deliberately excluded: IREE commonly
+// uses them as uninitialized output storage.
+static bool hasExternalStorageProvenance(Value value) {
+	Value current = value;
+	for (int hop = 0; hop < 16; ++hop) {
+		if (!current)
+			return false;
+		if (isa<BlockArgument>(current))
+			return true;
+		Operation *def = current.getDefiningOp();
+		if (!def)
+			return false;
+		if (isa<mlir::iree_compiler::IREE::HAL::InterfaceBindingSubspanOp>(def))
+			return true;
+		// Bufferization may interpose assume-alignment, cast, or view-like
+		// operations between the binding and the matmul. Follow the declared
+		// storage source rather than an arbitrary sole operand: a dynamic local
+		// allocation can also have one operand (its size), but is still fresh.
+		auto view = dyn_cast<ViewLikeOpInterface>(def);
+		if (!view)
+			return false;
+		current = view.getViewSource();
+	}
+	return false;
+}
 
 // Result of matching the canonical quantized-matmul tail that IREE emits for
 // QDQ models. The chain (post-bufferization, inside a single dispatch) is:
@@ -76,6 +385,7 @@ namespace {
 // completes in 28,800 cycles vs our (pre-fold) 16.3M.
 struct RescaleFoldMatch {
 	linalg::GenericOp biasAddOp; // optional bias-add op (may be null)
+	linalg::GenericOp preRescaleOp; // optional split i32 -> scaled-f32 op
 	linalg::GenericOp rescaleOp;
 	Value outI8; // destination memref for the fused matmul (i8)
 	Value biasMemRef; // the i32 bias buffer (only valid if biasAddOp set)
@@ -84,6 +394,221 @@ struct RescaleFoldMatch {
 	bool biasIsBroadcast; // true → bias memref is rank-1 / broadcast indexed,
 						  //        emit TileMatMul with repeatingBias=true
 };
+
+// Bufferization may fuse a QDQ classifier's f32 bias recovery, integer add,
+// and requantization into one generic. Keep that exact form recognizable so
+// the bias can become Gemmini D rather than forcing a full-width C store.
+struct F32BiasRescaleFoldMatch {
+	linalg::GenericOp rescaleOp;
+	Value outI8;
+	Value biasF32;
+	float inputScale;
+	float accScale;
+};
+
+static std::optional<F32BiasRescaleFoldMatch>
+tryMatchF32BiasI32ToI8Rescale(linalg::MatmulOp matmul) {
+	Value matmulDest = matmul.getDpsInits()[0];
+	auto destTy = dyn_cast<MemRefType>(matmulDest.getType());
+	if (!destTy || destTy.getRank() != 2 || destTy.getShape()[0] != 1 ||
+		!destTy.getElementType().isSignlessInteger(32))
+		return std::nullopt;
+
+	for (Operation *user : matmulDest.getUsers()) {
+		auto gen = dyn_cast<linalg::GenericOp>(user);
+		if (!gen || gen->getBlock() != matmul->getBlock() ||
+			!matmul->isBeforeInBlock(gen) || gen.getNumDpsInputs() != 2 ||
+			gen.getNumDpsInits() != 1 || gen.getDpsInputs()[0] != matmulDest)
+			continue;
+		auto biasTy = dyn_cast<MemRefType>(gen.getDpsInputs()[1].getType());
+		auto outTy = dyn_cast<MemRefType>(gen.getDpsInits()[0].getType());
+		if (!biasTy || biasTy.getRank() != 2 || biasTy.getShape() != destTy.getShape() ||
+			!biasTy.getElementType().isF32() || !outTy ||
+			outTy.getShape() != destTy.getShape() ||
+			!outTy.getElementType().isSignlessInteger(8))
+			continue;
+		auto maps = gen.getIndexingMapsArray();
+		if (maps.size() != 3 || !maps[0].isIdentity() ||
+			!maps[1].isIdentity() || !maps[2].isIdentity())
+			continue;
+
+		Block &body = gen.getRegion().front();
+		SmallVector<Operation *> ops;
+		for (Operation &nested : body.without_terminator())
+			ops.push_back(&nested);
+		auto yield = dyn_cast<linalg::YieldOp>(body.getTerminator());
+		if (!yield || body.getNumArguments() != 3 || ops.size() != 12)
+			continue;
+		auto biasDiv = dyn_cast<arith::DivFOp>(ops[0]);
+		auto biasRound = dyn_cast<math::RoundEvenOp>(ops[1]);
+		auto biasCast = dyn_cast<arith::FPToSIOp>(ops[2]);
+		auto add = dyn_cast<arith::AddIOp>(ops[3]);
+		auto accCast = dyn_cast<arith::SIToFPOp>(ops[4]);
+		auto accMul = dyn_cast<arith::MulFOp>(ops[5]);
+		auto outDiv = dyn_cast<arith::DivFOp>(ops[6]);
+		auto outRound = dyn_cast<math::RoundEvenOp>(ops[7]);
+		auto addZp = dyn_cast<arith::AddFOp>(ops[8]);
+		auto maxF = dyn_cast<arith::MaximumFOp>(ops[9]);
+		auto minF = dyn_cast<arith::MinimumFOp>(ops[10]);
+		auto outCast = dyn_cast<arith::FPToSIOp>(ops[11]);
+		if (!biasDiv || !biasRound || !biasCast || !add || !accCast ||
+			!accMul || !outDiv || !outRound || !addZp || !maxF || !minF ||
+			!outCast)
+			continue;
+		Value accArg = body.getArgument(0), biasArg = body.getArgument(1);
+		if (biasDiv.getLhs() != biasArg ||
+			biasRound.getOperand() != biasDiv.getResult() ||
+			biasCast.getIn() != biasRound.getResult() ||
+			!((add.getLhs() == accArg && add.getRhs() == biasCast.getResult()) ||
+				(add.getRhs() == accArg && add.getLhs() == biasCast.getResult())) ||
+			accCast.getIn() != add.getResult() ||
+			accMul.getLhs() != accCast.getResult() ||
+			outDiv.getLhs() != accMul.getResult() ||
+			outRound.getOperand() != outDiv.getResult() ||
+			addZp.getLhs() != outRound.getResult() ||
+			maxF.getLhs() != addZp.getResult() ||
+			minF.getLhs() != maxF.getResult() ||
+			outCast.getIn() != minF.getResult() ||
+			yield.getOperand(0) != outCast.getResult())
+			continue;
+
+		auto getFloat = [](Value value) -> std::optional<double> {
+			auto constant = value.getDefiningOp<arith::ConstantOp>();
+			if (!constant)
+				return std::nullopt;
+			auto attr = dyn_cast<FloatAttr>(constant.getValue());
+			if (!attr)
+				return std::nullopt;
+			return attr.getValueAsDouble();
+		};
+		auto biasScale = getFloat(biasDiv.getRhs());
+		auto inputScale = getFloat(accMul.getRhs());
+		auto outputScale = getFloat(outDiv.getRhs());
+		auto zp = getFloat(addZp.getRhs());
+		auto lo = getFloat(maxF.getRhs());
+		auto hi = getFloat(minF.getRhs());
+		if (!biasScale || !inputScale || !outputScale || !zp || !lo || !hi ||
+			!std::isfinite(*inputScale) || *inputScale <= 0.0 ||
+			!std::isfinite(*outputScale) || *outputScale <= 0.0 ||
+			*inputScale != *biasScale || *zp != 0.0 || *lo != -128.0 ||
+			*hi != 127.0)
+			continue;
+		double net = *inputScale / *outputScale;
+		if (!std::isfinite(net) || net <= 0.0)
+			continue;
+
+		for (Operation *destUser : matmulDest.getUsers()) {
+			if (destUser == matmul.getOperation() || destUser == gen.getOperation())
+				continue;
+			if (isa<linalg::FillOp>(destUser) &&
+				destUser->isBeforeInBlock(matmul.getOperation()))
+				continue;
+			return std::nullopt;
+		}
+		return F32BiasRescaleFoldMatch{gen, gen.getDpsInits()[0],
+			gen.getDpsInputs()[1], static_cast<float>(*inputScale),
+			static_cast<float>(net)};
+	}
+	return std::nullopt;
+}
+
+// Match the split form of the QDQ head that IREE may produce after
+// bufferization:
+//
+//   linalg.generic ins(%acc : i32) outs(%tmp : f32) {
+//     %f = arith.sitofp %acc
+//     %s = arith.mulf %f, %scale_in
+//     linalg.yield %s
+//   }
+//
+// Keeping this deliberately exact is important: removing the temporary is
+// only sound when it contains precisely the scaled accumulator and has no
+// other consumers.
+static std::optional<double> matchSplitI32ToScaledF32Body(
+	linalg::GenericOp gen) {
+	Block &body = gen.getRegion().front();
+	if (body.getNumArguments() != 2)
+		return std::nullopt;
+	auto term = dyn_cast<linalg::YieldOp>(body.getTerminator());
+	if (!term || term.getNumOperands() != 1)
+		return std::nullopt;
+
+	SmallVector<Operation *> ops;
+	for (Operation &nested : body.without_terminator())
+		ops.push_back(&nested);
+	if (ops.size() != 2)
+		return std::nullopt;
+	auto sitofp = dyn_cast<arith::SIToFPOp>(ops[0]);
+	auto mulf = dyn_cast<arith::MulFOp>(ops[1]);
+	if (!sitofp || !mulf || sitofp.getIn() != body.getArgument(0) ||
+		mulf.getLhs() != sitofp.getResult() ||
+		term.getOperand(0) != mulf.getResult())
+		return std::nullopt;
+	auto scaleCst = mulf.getRhs().getDefiningOp<arith::ConstantOp>();
+	if (!scaleCst)
+		return std::nullopt;
+	auto scaleAttr = dyn_cast<FloatAttr>(scaleCst.getValue());
+	if (!scaleAttr)
+		return std::nullopt;
+	double scale = scaleAttr.getValueAsDouble();
+	if (!std::isfinite(scale) || scale <= 0.0)
+		return std::nullopt;
+	return scale;
+}
+
+// Match the second half of the split form. The zero-point and saturation
+// bounds are intentionally fixed to the symmetric i8 contract implemented by
+// the classic Gemmini target.
+static std::optional<double> matchSplitScaledF32ToI8Body(
+	linalg::GenericOp gen) {
+	Block &body = gen.getRegion().front();
+	if (body.getNumArguments() != 2)
+		return std::nullopt;
+	auto term = dyn_cast<linalg::YieldOp>(body.getTerminator());
+	if (!term || term.getNumOperands() != 1)
+		return std::nullopt;
+
+	SmallVector<Operation *> ops;
+	for (Operation &nested : body.without_terminator())
+		ops.push_back(&nested);
+	if (ops.size() != 6)
+		return std::nullopt;
+	auto divf = dyn_cast<arith::DivFOp>(ops[0]);
+	auto round = dyn_cast<math::RoundEvenOp>(ops[1]);
+	auto addZp = dyn_cast<arith::AddFOp>(ops[2]);
+	auto maxF = dyn_cast<arith::MaximumFOp>(ops[3]);
+	auto minF = dyn_cast<arith::MinimumFOp>(ops[4]);
+	auto fptosi = dyn_cast<arith::FPToSIOp>(ops[5]);
+	if (!divf || !round || !addZp || !maxF || !minF || !fptosi)
+		return std::nullopt;
+	if (divf.getLhs() != body.getArgument(0) ||
+		round.getOperand() != divf.getResult() ||
+		addZp.getLhs() != round.getResult() ||
+		maxF.getLhs() != addZp.getResult() ||
+		minF.getLhs() != maxF.getResult() ||
+		fptosi.getIn() != minF.getResult() ||
+		term.getOperand(0) != fptosi.getResult())
+		return std::nullopt;
+
+	auto getF32 = [](Value value) -> std::optional<double> {
+		auto cst = value.getDefiningOp<arith::ConstantOp>();
+		if (!cst)
+			return std::nullopt;
+		auto attr = dyn_cast<FloatAttr>(cst.getValue());
+		if (!attr)
+			return std::nullopt;
+		return attr.getValueAsDouble();
+	};
+	auto outScale = getF32(divf.getRhs());
+	auto zeroPoint = getF32(addZp.getRhs());
+	auto clipLo = getF32(maxF.getRhs());
+	auto clipHi = getF32(minF.getRhs());
+	if (!outScale || !zeroPoint || !clipLo || !clipHi ||
+		!std::isfinite(*outScale) || *outScale <= 0.0 || *zeroPoint != 0.0 ||
+		*clipLo != -128.0 || *clipHi != 127.0)
+		return std::nullopt;
+	return outScale;
+}
 
 // Match the rescale linalg.generic body. `bbIn` is the bb-arg that the
 // matmul's int32 acc flows into.  Returns the extracted scale and a flag
@@ -95,7 +620,10 @@ static bool matchRescaleBody(
 	if (!term || term.getNumOperands() != 1)
 		return false;
 
-	auto fptosi = term->getOperand(0).getDefiningOp<arith::FPToSIOp>();
+	Value result = term->getOperand(0);
+	Value outerReluSource = matchReluSource(result);
+	auto fptosi = (outerReluSource ? outerReluSource : result)
+					  .getDefiningOp<arith::FPToSIOp>();
 	if (!fptosi)
 		return false;
 
@@ -200,6 +728,7 @@ static bool matchRescaleBody(
 	if (!std::isfinite(net) || net <= 0.0)
 		return false;
 	netScale = static_cast<float>(net);
+	relu |= static_cast<bool>(outerReluSource);
 	return true;
 }
 
@@ -342,8 +871,71 @@ static std::optional<RescaleFoldMatch> tryMatchI32ToI8Rescale(
 	Operation *rescaleAfter =
 		biasAdd ? biasAdd.getOperation() : matmul.getOperation();
 
+	linalg::GenericOp preRescale = nullptr;
 	linalg::GenericOp rescale =
 		findRescaleConsumer(rescaleSource, rescaleAfter);
+	std::optional<float> splitNetScale;
+	if (!rescale) {
+		// Some pipelines split the canonical rescale across an f32 temporary:
+		//   i32 --sitofp,mulf(scale_in)--> f32
+		//       --divf(scale_out),round,clip,fptosi--> i8
+		// Recognize only the exact, identity-indexed, single-use form.
+		for (Operation *user : rescaleSource.getUsers()) {
+			auto candidate = dyn_cast<linalg::GenericOp>(user);
+			if (!candidate ||
+				candidate->getBlock() != rescaleAfter->getBlock() ||
+				!rescaleAfter->isBeforeInBlock(candidate) ||
+				candidate.getNumDpsInputs() != 1 ||
+				candidate.getNumDpsInits() != 1 ||
+				candidate.getDpsInputs()[0] != rescaleSource)
+				continue;
+			auto inTy =
+				dyn_cast<MemRefType>(candidate.getDpsInputs()[0].getType());
+			auto outTy =
+				dyn_cast<MemRefType>(candidate.getDpsInits()[0].getType());
+			if (!inTy || !outTy ||
+				!inTy.getElementType().isSignlessInteger(32) ||
+				!outTy.getElementType().isF32())
+				continue;
+			auto maps = candidate.getIndexingMapsArray();
+			if (maps.size() != 2 || !maps[0].isIdentity() ||
+				!maps[1].isIdentity())
+				continue;
+			auto inScale = matchSplitI32ToScaledF32Body(candidate);
+			if (!inScale)
+				continue;
+
+			Value tmpF32 = candidate.getDpsInits()[0];
+			auto terminal = findRescaleConsumer(tmpF32, candidate);
+			if (!terminal)
+				continue;
+			auto outScale = matchSplitScaledF32ToI8Body(terminal);
+			if (!outScale)
+				continue;
+			double net = *inScale / *outScale;
+			if (!std::isfinite(net) || net <= 0.0)
+				continue;
+
+			bool tmpHasUnexpectedUser = false;
+			for (Operation *tmpUser : tmpF32.getUsers()) {
+				if (tmpUser == candidate.getOperation() ||
+					tmpUser == terminal.getOperation())
+					continue;
+				if (isa<linalg::FillOp>(tmpUser) &&
+					tmpUser->isBeforeInBlock(candidate.getOperation()))
+					continue;
+				tmpHasUnexpectedUser = true;
+				break;
+			}
+			if (tmpHasUnexpectedUser)
+				continue;
+
+			preRescale = candidate;
+			rescale = terminal;
+			splitNetScale = static_cast<float>(net);
+			break;
+		}
+	}
 	if (!rescale)
 		return std::nullopt;
 
@@ -357,7 +949,10 @@ static std::optional<RescaleFoldMatch> tryMatchI32ToI8Rescale(
 			continue;
 		if (biasAdd && user == biasAdd.getOperation())
 			continue;
-		if (!biasAdd && user == rescale.getOperation())
+		if (!biasAdd &&
+			user ==
+				(preRescale ? preRescale.getOperation()
+							: rescale.getOperation()))
 			continue;
 		if (isa<linalg::FillOp>(user) &&
 			user->isBeforeInBlock(matmul.getOperation()))
@@ -369,7 +964,9 @@ static std::optional<RescaleFoldMatch> tryMatchI32ToI8Rescale(
 		for (Operation *user : biasOut.getUsers()) {
 			if (user == biasAdd.getOperation())
 				continue;
-			if (user == rescale.getOperation())
+			if (user ==
+				(preRescale ? preRescale.getOperation()
+							: rescale.getOperation()))
 				continue;
 			if (isa<linalg::FillOp>(user) &&
 				user->isBeforeInBlock(biasAdd.getOperation()))
@@ -378,17 +975,21 @@ static std::optional<RescaleFoldMatch> tryMatchI32ToI8Rescale(
 		}
 	}
 
-	Block &body = rescale.getRegion().front();
-	if (body.getNumArguments() != 2)
-		return std::nullopt;
-	Value bbIn = body.getArgument(0);
 	float net = 0.0f;
 	bool relu = false;
-	if (!matchRescaleBody(rescale, bbIn, net, relu))
-		return std::nullopt;
+	if (splitNetScale) {
+		net = *splitNetScale;
+	} else {
+		Block &body = rescale.getRegion().front();
+		if (body.getNumArguments() != 2)
+			return std::nullopt;
+		Value bbIn = body.getArgument(0);
+		if (!matchRescaleBody(rescale, bbIn, net, relu))
+			return std::nullopt;
+	}
 
-	return RescaleFoldMatch{biasAdd, rescale, rescale.getDpsInits()[0], biasVal,
-		net, relu, biasIsBroadcast};
+	return RescaleFoldMatch{biasAdd, preRescale, rescale,
+		rescale.getDpsInits()[0], biasVal, net, relu, biasIsBroadcast};
 }
 
 // Result of matching the chained residual rescale that follows the matmul
@@ -617,7 +1218,8 @@ struct HeadRescaleSplitMatch {
 	linalg::GenericOp chainedOp; // the long-body 1-input rescale chain
 	Value biasMemRef; // (only valid if biasAddOp set)
 	float accScale;
-	int64_t headOpCount; // 8 (the canonical rescale prefix)
+	int64_t sourceInputIndex; // input carrying the matmul's i32 accumulator
+	int64_t headOpStart; // first op of the canonical 8-op rescale
 };
 
 static std::optional<HeadRescaleSplitMatch> tryMatchHeadRescaleAndSplit(
@@ -633,8 +1235,10 @@ static std::optional<HeadRescaleSplitMatch> tryMatchHeadRescaleAndSplit(
 	Operation *chainedAfter =
 		biasAdd ? biasAdd.getOperation() : matmul.getOperation();
 
-	// 1-input generic consuming chainedSource, identity-indexed, writing i8.
+	// Generic consuming chainedSource, identity-indexed. It may also consume a
+	// residual branch, and may write either i8 or f32 (Q -> ReLU -> Q -> DQ).
 	linalg::GenericOp chained = nullptr;
+	int64_t sourceInputIndex = -1;
 	for (Operation *user : chainedSource.getUsers()) {
 		auto gen = dyn_cast<linalg::GenericOp>(user);
 		if (!gen)
@@ -643,19 +1247,31 @@ static std::optional<HeadRescaleSplitMatch> tryMatchHeadRescaleAndSplit(
 			continue;
 		if (!chainedAfter->isBeforeInBlock(gen))
 			continue;
-		if (gen.getNumDpsInputs() != 1 || gen.getNumDpsInits() != 1)
+		if (gen.getNumDpsInputs() < 1 || gen.getNumDpsInits() != 1)
 			continue;
-		if (gen.getDpsInputs()[0] != chainedSource)
-			continue;
-		auto outTy = dyn_cast<MemRefType>(gen.getDpsInits()[0].getType());
-		if (!outTy || !outTy.getElementType().isInteger(8))
+		int64_t candidateSourceIndex = -1;
+		for (auto [index, input] : llvm::enumerate(gen.getDpsInputs())) {
+			if (input == chainedSource) {
+				if (candidateSourceIndex != -1) {
+					candidateSourceIndex = -1;
+					break;
+				}
+				candidateSourceIndex = static_cast<int64_t>(index);
+			}
+		}
+		if (candidateSourceIndex == -1)
 			continue;
 		auto maps = gen.getIndexingMapsArray();
-		if (maps.size() != 2)
+		if (maps.size() != gen.getNumDpsInputs() + 1)
 			continue;
-		if (!maps[0].isIdentity() || !maps[1].isIdentity())
+		// The matmul accumulator itself must be read element-for-element.
+		// Other operands and the result may use different maps; preserving
+		// those maps on the residual tail is what lets this fold coexist with
+		// a fused HWC/CHW transpose.
+		if (!maps[candidateSourceIndex].isIdentity())
 			continue;
 		chained = gen;
+		sourceInputIndex = candidateSourceIndex;
 		break;
 	}
 	if (!chained)
@@ -691,36 +1307,65 @@ static std::optional<HeadRescaleSplitMatch> tryMatchHeadRescaleAndSplit(
 	SmallVector<Operation *> ops;
 	for (Operation &nested : body.without_terminator())
 		ops.push_back(&nested);
-	// Need MORE than the trivial 8-op rescale.
+	// Need more than the trivial 8-op rescale handled by
+	// tryMatchI32ToI8Rescale.
 	if (ops.size() <= 8)
 		return std::nullopt;
 
-	auto sf = dyn_cast<arith::SIToFPOp>(ops[0]);
-	auto mf = dyn_cast<arith::MulFOp>(ops[1]);
-	auto df = dyn_cast<arith::DivFOp>(ops[2]);
-	auto rd = dyn_cast<math::RoundEvenOp>(ops[3]);
-	auto af = dyn_cast<arith::AddFOp>(ops[4]);
-	auto mx = dyn_cast<arith::MaximumFOp>(ops[5]);
-	auto mn = dyn_cast<arith::MinimumFOp>(ops[6]);
-	auto fp = dyn_cast<arith::FPToSIOp>(ops[7]);
-	if (!sf || !mf || !df || !rd || !af || !mx || !mn || !fp)
-		return std::nullopt;
-	Value mmIn = body.getArgument(0);
-	if (sf.getIn() != mmIn)
-		return std::nullopt;
-	if (mf.getLhs() != sf.getResult())
-		return std::nullopt;
-	if (df.getLhs() != mf.getResult())
-		return std::nullopt;
-	if (rd.getOperand() != df.getResult())
-		return std::nullopt;
-	if (af.getLhs() != rd.getResult())
-		return std::nullopt;
-	if (mx.getLhs() != af.getResult())
-		return std::nullopt;
-	if (mn.getLhs() != mx.getResult())
-		return std::nullopt;
-	if (fp.getIn() != mn.getResult())
+	// Residual bodies can place the canonical matmul rescale after unrelated
+	// residual conversion ops. Find an exact contiguous 8-op chain rooted at
+	// the matmul input rather than assuming it starts at operation zero.
+	Value mmIn = body.getArgument(sourceInputIndex);
+	int64_t headOpStart = -1;
+	arith::MulFOp mf = nullptr;
+	arith::DivFOp df = nullptr;
+	arith::AddFOp af = nullptr;
+	arith::MaximumFOp mx = nullptr;
+	arith::MinimumFOp mn = nullptr;
+	for (size_t i = 0; i + 8 <= ops.size(); ++i) {
+		auto sfCandidate = dyn_cast<arith::SIToFPOp>(ops[i]);
+		auto mfCandidate = dyn_cast<arith::MulFOp>(ops[i + 1]);
+		auto dfCandidate = dyn_cast<arith::DivFOp>(ops[i + 2]);
+		auto rd = dyn_cast<math::RoundEvenOp>(ops[i + 3]);
+		auto afCandidate = dyn_cast<arith::AddFOp>(ops[i + 4]);
+		auto mxCandidate = dyn_cast<arith::MaximumFOp>(ops[i + 5]);
+		auto mnCandidate = dyn_cast<arith::MinimumFOp>(ops[i + 6]);
+		auto fp = dyn_cast<arith::FPToSIOp>(ops[i + 7]);
+		if (!sfCandidate || !mfCandidate || !dfCandidate || !rd ||
+			!afCandidate || !mxCandidate || !mnCandidate || !fp)
+			continue;
+		if (sfCandidate.getIn() != mmIn ||
+			mfCandidate.getLhs() != sfCandidate.getResult() ||
+			dfCandidate.getLhs() != mfCandidate.getResult() ||
+			rd.getOperand() != dfCandidate.getResult() ||
+			afCandidate.getLhs() != rd.getResult() ||
+			mxCandidate.getLhs() != afCandidate.getResult() ||
+			mnCandidate.getLhs() != mxCandidate.getResult() ||
+			fp.getIn() != mnCandidate.getResult())
+			continue;
+		// The omitted accumulator argument and intermediate values must not
+		// feed anything outside this exact chain. The final i8 result is
+		// deliberately allowed to feed the remainder of the generic.
+		if (!mmIn.hasOneUse())
+			continue;
+		bool singleUseIntermediates = true;
+		for (size_t j = i; j < i + 7; ++j) {
+			if (!ops[j]->getResult(0).hasOneUse()) {
+				singleUseIntermediates = false;
+				break;
+			}
+		}
+		if (!singleUseIntermediates)
+			continue;
+		headOpStart = static_cast<int64_t>(i);
+		mf = mfCandidate;
+		df = dfCandidate;
+		af = afCandidate;
+		mx = mxCandidate;
+		mn = mnCandidate;
+		break;
+	}
+	if (headOpStart == -1)
 		return std::nullopt;
 
 	auto checkConst = [&](Value v, double expected) {
@@ -759,7 +1404,8 @@ static std::optional<HeadRescaleSplitMatch> tryMatchHeadRescaleAndSplit(
 	m.chainedOp = chained;
 	m.biasMemRef = biasVal;
 	m.accScale = static_cast<float>(net);
-	m.headOpCount = 8;
+	m.sourceInputIndex = sourceInputIndex;
+	m.headOpStart = headOpStart;
 	return m;
 }
 
@@ -884,9 +1530,57 @@ struct LowerMatmulTileToISA final : OpRewritePattern<MatmulTileOp> {
 // gemmini.* tensor-tier. The gemmini tensor ops still exist for the host-
 // IR debug path (lowerBackToIREE=true), but inside the dispatch we go
 // straight from linalg to ISA.
+// Collect only speculatable, effect-free dependencies in the same block.
+// Do not move allocations, loads, stores, or a potentially trapping index
+// calculation. Failure leaves the IR untouched and the epilogue unfused.
+static LogicalResult makeFoldOperandsAvailable(
+    ValueRange values, Operation *anchor, PatternRewriter &rewriter) {
+  DominanceInfo dominance(anchor->getParentOp());
+  SmallVector<Operation *> ordered;
+  llvm::SmallPtrSet<Operation *, 16> visited;
+  std::function<LogicalResult(Value)> collect = [&](Value value) {
+    if (!value || dominance.dominates(value, anchor))
+      return success();
+    Operation *def = value.getDefiningOp();
+    if (!def || def->getBlock() != anchor->getBlock() || !isPure(def))
+      return failure();
+    if (!visited.insert(def).second)
+      return success();
+    for (Value operand : def->getOperands())
+      if (failed(collect(operand)))
+        return failure();
+    ordered.push_back(def);
+    return success();
+  };
+  for (Value value : values)
+    if (failed(collect(value)))
+      return failure();
+  for (Operation *def : ordered)
+    rewriter.moveOpBefore(def, anchor);
+  return success();
+}
+
+// Passes `bias` as Gemmini's D operand. A rank-1 bias becomes a one-row view that
+// the hardware replays across every output row.
+static Value getBiasOperand(Value bias, bool &repeatingBias, Location loc,
+	PatternRewriter &rewriter) {
+	auto type = cast<MemRefType>(bias.getType());
+	repeatingBias = type.getRank() == 1;
+	if (!repeatingBias)
+		return bias;
+	SmallVector<ReassociationIndices> reassociation = {{0, 1}};
+	SmallVector<int64_t> shape{1, type.getDimSize(0)};
+	auto expanded =
+		memref::ExpandShapeOp::computeExpandedType(type, shape, reassociation);
+	return rewriter.create<memref::ExpandShapeOp>(
+		loc, *expanded, bias, reassociation);
+}
+
 struct LowerBufferizedLinalgMatmulToTileMatmul final
 	: OpRewritePattern<linalg::MatmulOp> {
-	using OpRewritePattern::OpRewritePattern;
+	LowerBufferizedLinalgMatmulToTileMatmul(
+		MLIRContext *context, Dataflow defaultDataflow)
+		: OpRewritePattern(context), defaultDataflow(defaultDataflow) {}
 
 	LogicalResult matchAndRewrite(
 		linalg::MatmulOp op, PatternRewriter &rewriter) const override {
@@ -899,23 +1593,44 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 		Value lhs = op.getDpsInputs()[0];
 		Value rhs = op.getDpsInputs()[1];
 		Value out = op.getDpsInits()[0];
-		if (!isa<MemRefType>(lhs.getType()) ||
-			!isa<MemRefType>(rhs.getType()) || !isa<MemRefType>(out.getType()))
+		auto lhsType = dyn_cast<MemRefType>(lhs.getType());
+		auto rhsType = dyn_cast<MemRefType>(rhs.getType());
+		auto outType = dyn_cast<MemRefType>(out.getType());
+		if (!lhsType || !rhsType || !outType)
 			return rewriter.notifyMatchFailure(op, "non-memref operand");
 
+		// The classic Gemmini target consumes i8 operands with i32
+		// accumulation. Its MX path additionally supports f8E4M3FN operands
+		// with bf16/f32 accumulation. Do not reinterpret an ordinary f32
+		// matmul as Gemmini data: doing so sends the low bytes of IEEE-754
+		// values through the int8 systolic array and silently corrupts the
+		// result (observed on canonical ResNet-50's final classifier).
+		Type lhsElemType = lhsType.getElementType();
+		Type rhsElemType = rhsType.getElementType();
+		Type outElemType = outType.getElementType();
+		bool isInt8Path = lhsElemType.isSignlessInteger(8) &&
+			rhsElemType.isSignlessInteger(8) &&
+			outElemType.isSignlessInteger(32);
+		bool isFP8Path = isa<Float8E4M3FNType>(lhsElemType) &&
+			isa<Float8E4M3FNType>(rhsElemType) &&
+			(outElemType.isBF16() || outElemType.isF32());
+		if (!isInt8Path && !isFP8Path) {
+			return rewriter.notifyMatchFailure(
+				op, "unsupported Gemmini matmul element types");
+		}
+
+
+		// Look for the fill first: the allocas created below would hide it.
+		linalg::FillOp zeroInitializer = findZeroInitializer(op, out);
 		Location loc = op.getLoc();
 
-		// 2026-05-19 BIAS-PATH REVERT: previously aliased D = out to expose
-		// pre-fills as bias. Real models (dronet's FC matmul dispatches
-		// 31/32) have an alloca output that's stack-garbage uninitialized
-		// — MVIN-D pulled that garbage in as "bias", adding random i32
-		// to the matmul result. Confirmed on FireSim: the fixture
-		// matmul_1x1x2048 (fresh alloca, often zero) passed; dronet's
-		// same shape failed because its alloca had prior dispatches'
-		// stack residue. Revert to emptyD so noBias=true is inferred,
-		// PRELOAD emits OVERWRITE mode, accumulator = pure A·B.
-		// Models that genuinely need an int32 bias should inject it via
-		// a downstream linalg.generic, not via the matmul's outs buffer.
+		// 2026-05-19 BIAS-PATH REVERT: do not blindly alias D = out. Real
+		// models can use a fresh alloca as output storage; MVIN-D would then
+		// consume stack garbage as bias. Conversely, an externally backed
+		// `outs` buffer is a live linalg accumulator and cannot be discarded.
+		// ResNet-50's first bottleneck downsample receives its broadcast bias
+		// from a preceding dispatch in exactly this form. Preserve only values
+		// whose provenance reaches a function argument or HAL binding.
 		// 2026-05-22 BUG FIX (multi-N-tile MVIN-D OOB): see
 		// ConvertNamedMatmulPattern above for the full rationale.
 		// Allocate D as 1×N with repeatingBias=true so the buffer stays
@@ -1004,7 +1719,7 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 				"fold bTranspose into an explicit linalg.transpose.");
 		}
 
-		Dataflow dataflow = Dataflow::OutputStationary;
+		Dataflow dataflow = defaultDataflow;
 
 		// MATMUL+RESCALE FUSION (2026-05-26): if the matmul's i32 result is
 		// consumed by the canonical sitofp→mulf→divf→roundeven→addf→
@@ -1017,14 +1732,25 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 		// gap that made dronet's matmul_3136x32x27 take 16.3M cycles vs the
 		// canonical chipyard equivalent's 28K.
 		Value cArray = out;
-		Value dArray = emptyD;
+		bool hasExternalInitializer =
+			!zeroInitializer && hasExternalStorageProvenance(out);
+		Value dArray = hasExternalInitializer ? out : emptyD;
 		llvm::APFloat accScale(identity);
 		bool fullCFinal = fullC;
-		bool repeatingBias = true;
+		bool repeatingBias = !hasExternalInitializer;
 		int64_t actAttr = 0; // NO_ACTIVATION
 		std::optional<RescaleFoldMatch> fold = tryMatchI32ToI8Rescale(op);
+		std::optional<F32BiasRescaleFoldMatch> f32BiasFold =
+			tryMatchF32BiasI32ToI8Rescale(op);
 		std::optional<ChainedResidualFoldMatch> chainedFold;
 		std::optional<HeadRescaleSplitMatch> headSplit;
+        if (fold && failed(makeFoldOperandsAvailable(
+                ValueRange{fold->outI8, fold->biasMemRef}, op, rewriter)))
+          fold.reset();
+        if (f32BiasFold && failed(makeFoldOperandsAvailable(
+                ValueRange{f32BiasFold->outI8, f32BiasFold->biasF32},
+                op, rewriter)))
+          f32BiasFold.reset();
 		if (fold.has_value()) {
 			cArray = fold->outI8;
 			accScale = llvm::APFloat(fold->accScale);
@@ -1032,24 +1758,47 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 			if (fold->relu)
 				actAttr = 1; // RELU
 			if (fold->biasAddOp) {
-				if (fold->biasIsBroadcast) {
-					// Bias is rank-1 N-element; reshape it to a 1×N row
-					// view and let Gemmini's repeatingBias=true replay it
-					// across all M output rows (stride-0 MVIN-D).
-					auto bTy = cast<MemRefType>(fold->biasMemRef.getType());
-					assert(bTy.getRank() == 1);
-					auto reshaped = MemRefType::get(
-						{1, bTy.getShape()[0]}, bTy.getElementType());
-					SmallVector<ReassociationIndices> reassoc = {{0, 1}};
-					dArray = rewriter.create<memref::ExpandShapeOp>(
-						loc, reshaped, fold->biasMemRef, reassoc);
-					repeatingBias = true;
-				} else {
-					// Full MxN bias — forward as-is with strideD = N elems.
-					dArray = fold->biasMemRef;
-					repeatingBias = false;
-				}
+				dArray =
+					getBiasOperand(fold->biasMemRef, repeatingBias, loc, rewriter);
 			}
+		} else if (f32BiasFold.has_value()) {
+			// The classifier bias reached this dispatch as f32 because that is
+			// how ONNX QDQ spells a quantized bias. Recover its original i32
+			// values in a small host loop, then pass them as Gemmini D. The
+			// 1000-element conversion precedes command issue; the 2.048M MAC
+			// classifier itself and its narrow requantized store remain on the
+			// accelerator.
+			auto biasTy = cast<MemRefType>(f32BiasFold->biasF32.getType());
+			auto biasI32Ty = MemRefType::get(
+				biasTy.getShape(), rewriter.getI32Type());
+			Value biasI32 = rewriter.create<memref::AllocaOp>(loc, biasI32Ty);
+			Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+			Value one = rewriter.create<arith::ConstantIndexOp>(loc, 1);
+			Value upper = rewriter.create<arith::ConstantIndexOp>(
+				loc, biasTy.getShape()[1]);
+			auto loop = rewriter.create<scf::ForOp>(loc, zero, upper, one);
+			{
+				OpBuilder::InsertionGuard guard(rewriter);
+				rewriter.setInsertionPointToStart(loop.getBody());
+				Value loaded = rewriter.create<memref::LoadOp>(
+					loc, f32BiasFold->biasF32,
+					ValueRange{zero, loop.getInductionVar()});
+				Value scale = rewriter.create<arith::ConstantOp>(loc,
+					rewriter.getF32FloatAttr(f32BiasFold->inputScale));
+				Value divided =
+					rewriter.create<arith::DivFOp>(loc, loaded, scale);
+				Value rounded =
+					rewriter.create<math::RoundEvenOp>(loc, divided);
+				Value integer = rewriter.create<arith::FPToSIOp>(
+					loc, rewriter.getI32Type(), rounded);
+				rewriter.create<memref::StoreOp>(loc, integer, biasI32,
+					ValueRange{zero, loop.getInductionVar()});
+			}
+			cArray = f32BiasFold->outI8;
+			dArray = biasI32;
+			repeatingBias = false;
+			accScale = llvm::APFloat(f32BiasFold->accScale);
+			fullCFinal = false;
 		} else {
 			// CHAINED-RESIDUAL PARTIAL FOLD (2026-05-26 Opt#3): a residual-
 			// block matmul (dronet's dispatch_11/20/29) is followed by a
@@ -1063,18 +1812,26 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 			// of the original i32 destination (the new body's first 8 ops
 			// are gone — the input bb-arg IS already the intermediate i8).
 			chainedFold = tryMatchChainedResidualRescale(op);
+            if (chainedFold && failed(makeFoldOperandsAvailable(
+                    ValueRange{chainedFold->biasMemRef}, op, rewriter)))
+              chainedFold.reset();
 			if (chainedFold.has_value()) {
 				auto destTy = cast<MemRefType>(out.getType());
 				auto i8MemTy = MemRefType::get(
 					destTy.getShape(), rewriter.getIntegerType(8));
-				Value i8Alloca =
-					rewriter.create<memref::AllocaOp>(loc, i8MemTy);
-				cArray = i8Alloca;
+				Value inPlace = getInPlaceEpilogueBuffer(chainedFold->rescaleOp,
+					chainedFold->rescaleOp.getDpsInputs()[0], destTy);
+				if (inPlace && failed(makeFoldOperandsAvailable(
+								   ValueRange{inPlace}, op, rewriter)))
+					inPlace = nullptr;
+				cArray = inPlace
+					? inPlace
+					: rewriter.create<memref::AllocaOp>(loc, i8MemTy).getResult();
 				accScale = llvm::APFloat(chainedFold->accScale);
 				fullCFinal = false;
 				if (chainedFold->biasAddOp) {
-					dArray = chainedFold->biasMemRef;
-					repeatingBias = false;
+					dArray = getBiasOperand(
+						chainedFold->biasMemRef, repeatingBias, loc, rewriter);
 				}
 			} else {
 				// HEAD-RESCALE SPLIT (2026-05-26): yolov8n's matmul+SiLU
@@ -1086,18 +1843,29 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 				// read the alloca with the first 8 ops dropped (bb-arg
 				// becomes the i8 intermediate directly).
 				headSplit = tryMatchHeadRescaleAndSplit(op);
+                if (headSplit && failed(makeFoldOperandsAvailable(
+                        ValueRange{headSplit->biasMemRef}, op, rewriter)))
+                  headSplit.reset();
 				if (headSplit.has_value()) {
 					auto destTy = cast<MemRefType>(out.getType());
 					auto i8MemTy = MemRefType::get(
 						destTy.getShape(), rewriter.getIntegerType(8));
-					Value i8Alloca =
-						rewriter.create<memref::AllocaOp>(loc, i8MemTy);
-					cArray = i8Alloca;
+					Value inPlace = getInPlaceEpilogueBuffer(headSplit->chainedOp,
+						headSplit->chainedOp
+							.getDpsInputs()[headSplit->sourceInputIndex],
+						destTy);
+					if (inPlace && failed(makeFoldOperandsAvailable(
+									   ValueRange{inPlace}, op, rewriter)))
+						inPlace = nullptr;
+					cArray = inPlace
+						? inPlace
+						: rewriter.create<memref::AllocaOp>(loc, i8MemTy)
+							  .getResult();
 					accScale = llvm::APFloat(headSplit->accScale);
 					fullCFinal = false;
 					if (headSplit->biasAddOp) {
-						dArray = headSplit->biasMemRef;
-						repeatingBias = false;
+						dArray = getBiasOperand(
+							headSplit->biasMemRef, repeatingBias, loc, rewriter);
 					}
 				}
 			}
@@ -1117,11 +1885,17 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 			/*lowD=*/false,
 			/*weightA=*/0,
 			/*dataflow=*/static_cast<int64_t>(dataflow));
+		if (zeroInitializer)
+			rewriter.eraseOp(zeroInitializer);
 		if (fold.has_value()) {
 			rewriter.eraseOp(fold->rescaleOp);
+			if (fold->preRescaleOp)
+				rewriter.eraseOp(fold->preRescaleOp);
 			if (fold->biasAddOp)
 				rewriter.eraseOp(fold->biasAddOp);
 		}
+		if (f32BiasFold.has_value())
+			rewriter.eraseOp(f32BiasFold->rescaleOp);
 		if (chainedFold.has_value()) {
 			// Rebuild the residual-add + final rescale generic on top of
 			// the new i8 matmul output. Same indexing maps / iter types as
@@ -1173,44 +1947,31 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 				rewriter.eraseOp(chainedFold->biasAddOp);
 		}
 		if (headSplit.has_value()) {
-			// Replace the chained generic with a new generic that reads
-			// the i8 alloca and skips the first 8 ops of the original
-			// body. The bb-arg of the new generic IS the post-rescale i8
-			// intermediate, so wherever the original body referenced the
-			// fptosi result (ops[7]), the new body uses the bb-arg.
+			// Replace the chained generic with a new generic whose matmul
+			// input is the new i8 alloca. Skip only the matched 8-op QDQ
+			// chain and preserve every other input/op, including residual
+			// conversion and a final dequantization to f32.
 			linalg::GenericOp old = headSplit->chainedOp;
-			Block &oldBody = old.getRegion().front();
-			SmallVector<Operation *> oldOps;
-			for (Operation &nested : oldBody.without_terminator())
-				oldOps.push_back(&nested);
-			auto oldYield = cast<linalg::YieldOp>(oldBody.getTerminator());
-			Value oldFptosiResult = oldOps[7]->getResult(0);
-			Value outBuf = old.getDpsInits()[0];
-			SmallVector<AffineMap> maps = old.getIndexingMapsArray();
-			SmallVector<utils::IteratorType> iter = old.getIteratorTypesArray();
-			auto outTy = cast<MemRefType>(outBuf.getType());
+			int64_t headStart = headSplit->headOpStart;
 			OpBuilder::InsertionGuard g(rewriter);
 			rewriter.setInsertionPoint(old);
-			linalg::GenericOp tail =
-				rewriter.create<linalg::GenericOp>(old.getLoc(),
-					/*resultTensorTypes=*/TypeRange{},
-					/*inputs=*/ValueRange{cArray},
-					/*outputs=*/ValueRange{outBuf},
-					/*indexingMaps=*/maps,
-					/*iteratorTypes=*/iter,
-					/*bodyBuild=*/nullptr);
-			Block *newBlock = rewriter.createBlock(&tail.getRegion(),
-				tail.getRegion().end(),
-				TypeRange{rewriter.getIntegerType(8), outTy.getElementType()},
-				SmallVector<Location>{old.getLoc(), old.getLoc()});
-			rewriter.setInsertionPointToStart(newBlock);
-			IRMapping mapping;
-			mapping.map(oldFptosiResult, newBlock->getArgument(0));
-			for (size_t i = headSplit->headOpCount; i < oldOps.size(); ++i)
-				rewriter.clone(*oldOps[i], mapping);
-			Value yieldedVal = oldYield.getOperand(0);
-			rewriter.create<linalg::YieldOp>(
-				old.getLoc(), mapping.lookupOrDefault(yieldedVal));
+			IRMapping operandMapping;
+			operandMapping.map(
+				old.getDpsInputs()[headSplit->sourceInputIndex], cArray);
+			auto replacement = cast<linalg::GenericOp>(
+				rewriter.clone(*old.getOperation(), operandMapping));
+			Block &newBody = replacement.getRegion().front();
+			SmallVector<Operation *> replacementOps;
+			for (Operation &nested : newBody.without_terminator())
+				replacementOps.push_back(&nested);
+			BlockArgument newSourceArg =
+				newBody.getArgument(headSplit->sourceInputIndex);
+			newSourceArg.setType(rewriter.getIntegerType(8));
+			Value replacementFptosiResult =
+				replacementOps[headStart + 7]->getResult(0);
+			replacementFptosiResult.replaceAllUsesWith(newSourceArg);
+			for (int64_t index = headStart + 7; index >= headStart; --index)
+				rewriter.eraseOp(replacementOps[index]);
 			rewriter.eraseOp(old);
 			if (headSplit->biasAddOp)
 				rewriter.eraseOp(headSplit->biasAddOp);
@@ -1218,6 +1979,9 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 		rewriter.eraseOp(op);
 		return success();
 	}
+
+  private:
+	Dataflow defaultDataflow;
 };
 
 struct LowerConv2DToISA final : OpRewritePattern<Conv2DOp> {
@@ -1374,6 +2138,8 @@ struct LowerBufferizedLinalgConvToTileConv final
 			if (rhs != offset && lhs != offset)
 				return std::nullopt;
 			AffineExpr scaled = (rhs == offset) ? lhs : rhs;
+			if (scaled == base)
+				return 1;
 			// scaled == S * base
 			auto mul = dyn_cast<AffineBinaryOpExpr>(scaled);
 			if (!mul || mul.getKind() != AffineExprKind::Mul)
@@ -1500,19 +2266,13 @@ struct LowerBufferizedLinalgConvToTileConv final
 		auto tyield = dyn_cast<linalg::YieldOp>(tbody.getTerminator());
 		if (!tyield)
 			return failure();
-		// Opt#E coverage gate: ONLY accept the 9-op (no-ReLU) rescale chain.
-		// The 17-op (with-ReLU) chain runs a SECOND rescale after the ReLU
-		// (clamp → cmpi sgt 0 → select → sitofp → roundeven → addf → max →
-		// min → fptosi). libgemmini's tile_conv applies activation AFTER its
-		// single output scale, not BEFORE a second rescale — so emitting
-		// `act = RELU` here drops the second-rescale step and silently
-		// produces wrong output (hash drift confirmed on dronet 2026-05-26
-		// FireSim run). Leave those convs on the img2col→matmul path until
-		// we can correctly fuse the second rescale into the matmul output.
-		bool tailRelu = false;
-		if (tops.size() != 9) {
+		// Shape (B) requantizes a second time after the ReLU, but with no scale:
+		// it rounds and clamps an integer already in [0, 127], so it is the
+		// identity and the store's ReLU expresses the whole tail exactly. The
+		// ReLU may also come without that second requantization.
+		if (tops.size() != 9 && tops.size() != 11 && tops.size() != 17)
 			return failure();
-		}
+		bool tailRelu = tops.size() != 9;
 		auto addi = dyn_cast<arith::AddIOp>(tops[0]);
 		auto sf2 = dyn_cast<arith::SIToFPOp>(tops[1]);
 		auto mf = dyn_cast<arith::MulFOp>(tops[2]);
@@ -1550,36 +2310,13 @@ struct LowerBufferizedLinalgConvToTileConv final
 			if (tyield.getOperand(0) != fp.getResult())
 				return failure();
 		} else {
-			// Walk the ReLU + second-rescale tail (ops 9-16).
-			auto cmpi = dyn_cast<arith::CmpIOp>(tops[9]);
-			auto sel = dyn_cast<arith::SelectOp>(tops[10]);
-			auto sfR = dyn_cast<arith::SIToFPOp>(tops[11]);
-			auto rdR = dyn_cast<math::RoundEvenOp>(tops[12]);
-			auto afR = dyn_cast<arith::AddFOp>(tops[13]);
-			auto mxR = dyn_cast<arith::MaximumFOp>(tops[14]);
-			auto mnR = dyn_cast<arith::MinimumFOp>(tops[15]);
-			auto fpR = dyn_cast<arith::FPToSIOp>(tops[16]);
-			if (!cmpi || !sel || !sfR || !rdR || !afR || !mxR || !mnR || !fpR)
-				return failure();
-			if (cmpi.getPredicate() != arith::CmpIPredicate::sgt)
-				return failure();
-			if (cmpi.getLhs() != fp.getResult())
-				return failure();
-			if (sel.getTrueValue() != fp.getResult())
-				return failure();
-			if (sfR.getIn() != sel.getResult())
-				return failure();
-			if (rdR.getOperand() != sfR.getResult())
-				return failure();
-			if (afR.getLhs() != rdR.getResult())
-				return failure();
-			if (mxR.getLhs() != afR.getResult())
-				return failure();
-			if (mnR.getLhs() != mxR.getResult())
-				return failure();
-			if (fpR.getIn() != mnR.getResult())
-				return failure();
-			if (tyield.getOperand(0) != fpR.getResult())
+			Value relu = tyield.getOperand(0);
+			if (auto requant = relu.getDefiningOp<arith::FPToSIOp>()) {
+				relu = tops[10]->getResult(0);
+				if (!isIdentityRequant(requant, relu))
+					return failure();
+			}
+			if (matchReluSource(relu) != fp.getResult())
 				return failure();
 		}
 
@@ -1609,6 +2346,12 @@ struct LowerBufferizedLinalgConvToTileConv final
 		// only handle identity output; if transposed, emit tile_conv into a
 		// fresh HWC alloca and rewrite the tail to a pure i8 transpose.
 		bool tailIsTranspose = !tailMaps[2].isIdentity();
+
+		// The tail's output view may be created after the convolution.
+		if (failed(makeFoldOperandsAvailable(
+				ValueRange{tail.getDpsInits()[0], tail.getDpsInputs()[biasIdx]},
+				op, rewriter)))
+			return failure();
 
 		Location loc = op.getLoc();
 		// GemminiTileConvLowering expects rank-4 NHWC input/output (see
@@ -1727,6 +2470,107 @@ struct LowerBufferizedLinalgConvToTileConv final
 //       %d = arith.addi %out, %c
 //       linalg.yield %d
 //   }
+// Recover the canonical int8 contraction generic emitted by IREE after
+// bufferization. PyTorch linear weights naturally arrive as N x K, while
+// Gemmini's reliable path consumes a contiguous K x N matrix. Materialize a
+// real transpose (not a strided view) when required, then hand a named,
+// standard-layout linalg.matmul to the existing tile lowering.
+struct CanonicalizeInt8ContractionGeneric final
+	: OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp gen, PatternRewriter &rewriter) const override {
+		if (gen.hasPureTensorSemantics() || gen.getNumLoops() != 3 ||
+			gen.getNumDpsInputs() != 2 || gen.getNumDpsInits() != 1)
+			return failure();
+		auto iters = gen.getIteratorTypesArray();
+		if (iters.size() != 3 ||
+			iters[0] != utils::IteratorType::parallel ||
+			iters[1] != utils::IteratorType::parallel ||
+			iters[2] != utils::IteratorType::reduction)
+			return failure();
+
+		auto maps = gen.getIndexingMapsArray();
+		if (maps.size() != 3)
+			return failure();
+		MLIRContext *ctx = gen.getContext();
+		AffineExpr d0 = getAffineDimExpr(0, ctx);
+		AffineExpr d1 = getAffineDimExpr(1, ctx);
+		AffineExpr d2 = getAffineDimExpr(2, ctx);
+		AffineMap lhsMap = AffineMap::get(3, 0, {d0, d2}, ctx);
+		AffineMap rhsKxNMap = AffineMap::get(3, 0, {d2, d1}, ctx);
+		AffineMap rhsNxKMap = AffineMap::get(3, 0, {d1, d2}, ctx);
+		AffineMap outMap = AffineMap::get(3, 0, {d0, d1}, ctx);
+		if (maps[0] != lhsMap ||
+			(maps[1] != rhsKxNMap && maps[1] != rhsNxKMap) ||
+			maps[2] != outMap)
+			return failure();
+
+		// Require the exact signed int8 dot-product body:
+		// extsi(lhs), extsi(rhs), muli, addi(acc, product), yield.
+		Block &body = gen.getRegion().front();
+		if (body.getNumArguments() != 3)
+			return failure();
+		SmallVector<Operation *> ops;
+		for (Operation &nested : body.without_terminator())
+			ops.push_back(&nested);
+		if (ops.size() != 4)
+			return failure();
+		auto sx0 = dyn_cast<arith::ExtSIOp>(ops[0]);
+		auto sx1 = dyn_cast<arith::ExtSIOp>(ops[1]);
+		auto mul = dyn_cast<arith::MulIOp>(ops[2]);
+		auto add = dyn_cast<arith::AddIOp>(ops[3]);
+		auto yield = dyn_cast<linalg::YieldOp>(body.getTerminator());
+		if (!sx0 || !sx1 || !mul || !add || !yield ||
+			sx0.getIn() != body.getArgument(0) ||
+			sx1.getIn() != body.getArgument(1) ||
+			mul.getLhs() != sx0.getResult() ||
+			mul.getRhs() != sx1.getResult() ||
+			!((add.getLhs() == body.getArgument(2) &&
+				add.getRhs() == mul.getResult()) ||
+			  (add.getRhs() == body.getArgument(2) &&
+				add.getLhs() == mul.getResult())) ||
+			yield.getOperand(0) != add.getResult())
+			return failure();
+
+		Value lhs = gen.getDpsInputs()[0];
+		Value rhs = gen.getDpsInputs()[1];
+		Value out = gen.getDpsInits()[0];
+		auto lhsTy = dyn_cast<MemRefType>(lhs.getType());
+		auto rhsTy = dyn_cast<MemRefType>(rhs.getType());
+		auto outTy = dyn_cast<MemRefType>(out.getType());
+		if (!lhsTy || !rhsTy || !outTy || lhsTy.getRank() != 2 ||
+			rhsTy.getRank() != 2 || outTy.getRank() != 2 ||
+			!lhsTy.getElementType().isSignlessInteger(8) ||
+			!rhsTy.getElementType().isSignlessInteger(8) ||
+			!outTy.getElementType().isSignlessInteger(32))
+			return failure();
+
+		Location loc = gen.getLoc();
+		Value contiguousRhs = rhs;
+		if (maps[1] == rhsNxKMap) {
+			if (!rhsTy.hasStaticShape())
+				return failure();
+			int64_t n = rhsTy.getDimSize(0);
+			int64_t k = rhsTy.getDimSize(1);
+			auto transposedTy =
+				MemRefType::get({k, n}, rhsTy.getElementType());
+			contiguousRhs =
+				rewriter.create<memref::AllocaOp>(loc, transposedTy);
+			rewriter.create<linalg::TransposeOp>(loc, rhs, contiguousRhs,
+				ArrayRef<int64_t>{1, 0});
+		}
+
+		auto matmul = rewriter.create<linalg::MatmulOp>(loc,
+			TypeRange{}, ValueRange{lhs, contiguousRhs}, ValueRange{out});
+		matmul.setIndexingMapsAttr(rewriter.getAffineMapArrayAttr(
+			{lhsMap, rhsKxNMap, outMap}));
+		rewriter.eraseOp(gen);
+		return success();
+	}
+};
+
 // We swap the operands and emit a `linalg.matmul` with custom maps
 // [(d0,d2), (d2,d1), (d0,d1)] — same canonical "b-only-transposed" form
 // that MaterializeBTransposeAsLinalgTransposePattern (Opt#3) produces.
@@ -1832,20 +2676,41 @@ struct CanonicalizeSwappedMatmulLikeGeneric final
 
 struct GemminiLowerTileToISAPass final
 	: public impl::GemminiLowerTileToISAPassBase<GemminiLowerTileToISAPass> {
+	using Base = impl::GemminiLowerTileToISAPassBase<GemminiLowerTileToISAPass>;
+	using Base::Base;
 	GemminiLowerTileToISAPass() = default;
 	explicit GemminiLowerTileToISAPass(const GemminiTransformOptions &options)
 		: options(options) {}
 
 	void runOnOperation() override {
+		// Textual per-dispatch pipelines are parsed and run in IREE's
+		// executable worker contexts. The plugin registers the dialect, but a
+		// worker context may not have loaded it before this pass creates the
+		// first gemmini.tile_* operation. Load it explicitly at the producer
+		// boundary; relying only on pass dependent-dialect metadata caused the
+		// native path to crash (or be bypassed) while constructing the op.
+		getContext().getOrLoadDialect<GemminiDialect>();
 		auto func = getOperation();
 		RewritePatternSet patterns(&getContext());
 		patterns
-			.add<LowerMatmulTileToISA, LowerBufferizedLinalgMatmulToTileMatmul,
+			.add<LowerMatmulTileToISA,
 				LowerConv2DToISA, LowerBufferizedLinalgConvToTileConv,
+				CanonicalizeInt8ContractionGeneric,
 				CanonicalizeSwappedMatmulLikeGeneric>(&getContext());
+		patterns.add<LowerBufferizedLinalgMatmulToTileMatmul>(
+			&getContext(), static_cast<Dataflow>(this->dataflow.getValue()));
 		if (failed(applyPatternsGreedily(func, std::move(patterns)))) {
 			signalPassFailure();
 		}
+		// After the folds above, which match the unsimplified ReLU tail.
+		RewritePatternSet epiloguePatterns(&getContext());
+		epiloguePatterns.add<FoldIdentityRequant>(&getContext());
+		if (failed(applyPatternsGreedily(func, std::move(epiloguePatterns))))
+			return signalPassFailure();
+		RewritePatternSet tablePatterns(&getContext());
+		tablePatterns.add<TabulateInt8Epilogue>(&getContext());
+		if (failed(applyPatternsGreedily(func, std::move(tablePatterns))))
+			return signalPassFailure();
 
 		// If the function now contains any TileMatMul/TileConv op, ensure a
 		// final flush is emitted so the LegalizeForLLVMExport's per-op fence

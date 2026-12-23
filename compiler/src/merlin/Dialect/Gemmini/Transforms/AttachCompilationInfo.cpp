@@ -36,12 +36,20 @@
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenAttrs.h"
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenDialect.h"
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenInterfaces.h"
+#include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
+#include "iree/compiler/Dialect/TensorExt/IR/TensorExtTypes.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/IR/LinalgInterfaces.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Matchers.h"
 #include "llvm/Support/raw_ostream.h"
+#include <numeric>
 
 namespace mlir::iree_compiler::Gemmini {
 
@@ -54,6 +62,35 @@ namespace mlir::iree_compiler::Gemmini {
 // img2col` to be REMOVED from the preprocessing pipeline so convs survive
 // to this point as linalg.generic 6-loop ops.
 static constexpr bool kAttachOnConv2D = true;
+
+static bool hasGemminiMatmulElementTypes(
+	Value lhs, Value rhs, Value out, bool enableFP8Matmul) {
+	auto lhsType = dyn_cast<ShapedType>(lhs.getType());
+	auto rhsType = dyn_cast<ShapedType>(rhs.getType());
+	auto outType = dyn_cast<ShapedType>(out.getType());
+	if (!lhsType || !rhsType || !outType)
+		return false;
+
+	Type lhsElemType = lhsType.getElementType();
+	Type rhsElemType = rhsType.getElementType();
+	Type outElemType = outType.getElementType();
+	bool isInt8Path = lhsElemType.isSignlessInteger(8) &&
+		rhsElemType.isSignlessInteger(8) && outElemType.isSignlessInteger(32);
+	bool isFP8Path = enableFP8Matmul && isa<Float8E4M3FNType>(lhsElemType) &&
+		isa<Float8E4M3FNType>(rhsElemType) &&
+		(outElemType.isBF16() || outElemType.isF32());
+	return isInt8Path || isFP8Path;
+}
+
+static bool hasGemminiConvElementTypes(Value input, Value filter, Value out) {
+	auto inputType = dyn_cast<ShapedType>(input.getType());
+	auto filterType = dyn_cast<ShapedType>(filter.getType());
+	auto outType = dyn_cast<ShapedType>(out.getType());
+	return inputType && filterType && outType &&
+		inputType.getElementType().isSignlessInteger(8) &&
+		filterType.getElementType().isSignlessInteger(8) &&
+		outType.getElementType().isSignlessInteger(32);
+}
 
 static bool looksLikeConv2DGeneric(linalg::GenericOp op) {
 	auto iters = op.getIteratorTypesArray();
@@ -106,17 +143,20 @@ static bool looksLikeMatmulLikeGeneric(linalg::GenericOp op) {
 	if (maps.back().getNumResults() != 3)
 		return false;
 	// 2D weight + 3D feature map — matmul-like shape.
-	if (op.getNumDpsInputs() < 2)
+	if (op.getNumDpsInputs() < 2 || op.getNumDpsInits() != 1)
 		return false;
 	auto featTy = dyn_cast<RankedTensorType>(op.getDpsInputs()[0].getType());
 	auto wTy = dyn_cast<RankedTensorType>(op.getDpsInputs()[1].getType());
-	if (!featTy || !wTy)
+	auto outTy = dyn_cast<RankedTensorType>(op.getDpsInits()[0].getType());
+	if (!featTy || !wTy || !outTy)
 		return false;
-	if (featTy.getRank() != 3 || wTy.getRank() != 2)
+	if (featTy.getRank() != 3 || wTy.getRank() != 2 || outTy.getRank() != 3)
 		return false;
 	if (!featTy.getElementType().isSignlessInteger(8))
 		return false;
 	if (!wTy.getElementType().isSignlessInteger(8))
+		return false;
+	if (!outTy.getElementType().isSignlessInteger(32))
 		return false;
 	return true;
 }
@@ -148,11 +188,18 @@ static bool looksLikeMatmulLikeGeneric(linalg::GenericOp op) {
 static std::string buildGemminiDispatchPipeline(int64_t dim, int64_t addrLen,
 	int64_t accRows, int64_t bankRows, int64_t elemBits, int64_t accBits,
 	int64_t mxFormat, llvm::StringRef commandIssue, int64_t mmioBase,
-	bool loopWs, bool dispatchDebug) {
+	int64_t dataflow, bool loopWs, bool dispatchDebug) {
 	std::string result;
 	llvm::raw_string_ostream os(result);
-	os << "iree-codegen-llvmcpu-bufferization-pipeline,"
-		  "gemmini-lower-tile-to-isa,"
+	if (loopWs)
+		os << "gemmini-select-workgroup-tile,";
+	os << "iree-codegen-tile-and-distribute-to-workgroups-using-forall-op,"
+		  "iree-codegen-bufferize-dispatch-tensor-load-store,"
+		  "iree-codegen-combine-result-layout-transformation,"
+		  "canonicalize,cse,iree-codegen-propagate-dispatch-size-bounds,"
+		  "iree-codegen-forall-to-for,"
+		  "iree-codegen-llvmcpu-bufferization-pipeline,"
+		  "gemmini-lower-tile-to-isa{dataflow=" << dataflow << "},"
 		  "canonicalize,"
 		  "cse,"
 		  "iree-codegen-erase-hal-descriptor-type-from-memref,"
@@ -195,9 +242,11 @@ namespace {
 // Capping the workgroup at M=dim forces every dispatch to enter the
 // `spTiledMatmulWs(tileI=1, ...)` path that mlp_wide already exercises
 // successfully. The IREE dispatch distributor splits the matmul across
-// ceil(M/dim) workgroups; the plugin sees each as a clean M=dim sub-matmul.
+// output workgroups. Divisor tiles also bound N and avoid partial tiles;
+// the reduction dimension remains whole.
 static IREE::Codegen::CompilationInfoAttr buildCompilationInfo(
-	MLIRContext *ctx, StringRef pipelineString, int64_t dim) {
+	MLIRContext *ctx, StringRef pipelineString, int64_t dim,
+    int64_t nTile = 0) {
 	Attribute pipelineAttr =
 		IREE::Codegen::PassPipelineAttr::get(ctx, pipelineString);
 	// Use the auto-generated AttrDef::get that takes the pipelineAttr as a
@@ -214,7 +263,7 @@ static IREE::Codegen::CompilationInfoAttr buildCompilationInfo(
 	// `IREE::CPU::LoweringConfigAttr::getWorkgroupTileSizes()` (see
 	// `IREECPUAttrs.cpp:216` -> `TilingLevel::DistributionTiles`).
 	auto distTilingLevel = IREE::Codegen::LoweringConfigTilingLevelAttr::get(
-		ctx, /*sizes=*/ArrayRef<int64_t>{dim, 0, 0},
+		ctx, /*sizes=*/ArrayRef<int64_t>{dim, nTile, 0},
 		/*interchange=*/ArrayRef<int64_t>{},
 		/*scalableFlags=*/ArrayRef<bool>{});
 	SmallVector<NamedAttribute> items;
@@ -236,6 +285,8 @@ struct GemminiAttachCompilationInfoPass final
 
 	explicit GemminiAttachCompilationInfoPass(
 		const GemminiTransformOptions &transformOpts) {
+		enableFP8Matmul = transformOpts.enableFP8Matmul;
+		this->dataflow = static_cast<int64_t>(transformOpts.defaultDataflow);
 		this->dim = transformOpts.target.dim;
 		this->addrLen = transformOpts.target.addrLen;
 		this->accRows = transformOpts.target.accRows;
@@ -252,6 +303,12 @@ struct GemminiAttachCompilationInfoPass final
 	}
 
 	void runOnOperation() override {
+		// The pass pipeline encoded below is materialized only later, while
+		// executable translation may already be inside a pass-manager worker.
+		// Load Gemmini now at the ordinary post-global-optimization hook so
+		// those dynamically materialized passes can create gemmini.* ops
+		// without trying to load a dialect from inside an active pipeline.
+		getContext().getOrLoadDialect<GemminiDialect>();
 		FunctionOpInterface func = getOperation();
 		std::string pipelineString =
 			buildGemminiDispatchPipeline(this->dim.getValue(),
@@ -259,7 +316,8 @@ struct GemminiAttachCompilationInfoPass final
 				this->bankRows.getValue(), this->elemBits.getValue(),
 				this->accBits.getValue(), this->mxFormat.getValue(),
 				this->commandIssue.getValue(), this->mmioBase.getValue(),
-				this->loopWs.getValue(), this->dispatchDebug.getValue());
+				this->dataflow.getValue(), this->loopWs.getValue(),
+				this->dispatchDebug.getValue());
 		IREE::Codegen::CompilationInfoAttr info = buildCompilationInfo(
 			&getContext(), pipelineString, this->dim.getValue());
 		// Attach to named linalg.matmul ops AND to linalg.generic ops that
@@ -268,13 +326,42 @@ struct GemminiAttachCompilationInfoPass final
 		// disabled). Other linalg.generic ops (e.g. fills, elementwise)
 		// don't trigger our pipeline.
 		func.walk([&](Operation *op) {
-			if (isa<linalg::MatmulOp>(op)) {
-				setCompilationInfo(op, info);
+			if (auto matmul = dyn_cast<linalg::MatmulOp>(op)) {
+				if (matmul.getNumDpsInputs() == 2 &&
+					matmul.getNumDpsInits() == 1 &&
+					hasGemminiMatmulElementTypes(matmul.getDpsInputs()[0],
+						matmul.getDpsInputs()[1], matmul.getDpsInits()[0],
+						enableFP8Matmul)) {
+					// Bound both output dimensions of a static named matmul.
+                    // Exact divisors avoid dynamic
+                    // partial tiles in this Gemmini pipeline.
+                    auto bounds = matmul.getStaticLoopRanges();
+                    if (bounds.size() == 3 && bounds[0] > 0 && bounds[1] > 0) {
+                      auto tiledInfo = buildCompilationInfo(&getContext(),
+                          pipelineString, std::gcd(bounds[0], this->dim.getValue()),
+                          std::gcd(bounds[1], this->dim.getValue()));
+                      setCompilationInfo(op, tiledInfo);
+                    } else {
+                      op->emitError("Gemmini static matmul tiling requires static M/N");
+                      signalPassFailure();
+                    }
+				}
 				return;
 			}
 			if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
+				if (isStandaloneInt8Sum(generic)) {
+					setCompilationInfo(op,
+						buildCompilationInfo(
+							&getContext(), pipelineString, /*dim=*/0));
+					return;
+				}
 				// Matmul-shaped generic (M×K · K×N).
-				if (linalg::isaContractionOpInterface(generic)) {
+				if (generic.getNumDpsInputs() >= 2 &&
+					generic.getNumDpsInits() == 1 &&
+					linalg::isaContractionOpInterface(generic) &&
+					hasGemminiMatmulElementTypes(generic.getDpsInputs()[0],
+						generic.getDpsInputs()[1], generic.getDpsInits()[0],
+						enableFP8Matmul)) {
 					setCompilationInfo(op, info);
 					return;
 				}
@@ -283,8 +370,16 @@ struct GemminiAttachCompilationInfoPass final
 				// loop_conv_ws RoCC opcodes inside the dispatch.
 				// MaterializeUserConfigsPass propagates this
 				// compilation_info to the dispatch func.
-				if (kAttachOnConv2D && looksLikeConv2DGeneric(generic)) {
-					setCompilationInfo(op, info);
+				if (kAttachOnConv2D && looksLikeConv2DGeneric(generic) &&
+					generic.getNumDpsInputs() >= 2 &&
+					generic.getNumDpsInits() == 1 &&
+					hasGemminiConvElementTypes(generic.getDpsInputs()[0],
+						generic.getDpsInputs()[1], generic.getDpsInits()[0])) {
+					// The lowering tiles the whole convolution for the
+					// scratchpad and stores i8, so it needs no workgroup tiles.
+					setCompilationInfo(op,
+						buildCompilationInfo(
+							&getContext(), pipelineString, /*dim=*/0));
 					return;
 				}
 				// Opt#G — yolov8n matmul_like_* 4D-QDQ form (img2col'd
@@ -298,9 +393,213 @@ struct GemminiAttachCompilationInfoPass final
 			}
 		});
 	}
+
+  private:
+	bool enableFP8Matmul = false;
+};
+
+static bool isF32Constant(Value value, double expected) {
+	FloatAttr attr;
+	return matchPattern(value, m_Constant(&attr)) &&
+		attr.getValueAsDouble() == expected;
+}
+
+// Matches the symmetric i32 -> i8 requantization that LowerTileToISA folds into
+// Gemmini's scaled store, rooted at `acc`. The eight ops must be contiguous.
+static bool startsWithFoldableRequant(Value acc) {
+	if (!acc.hasOneUse())
+		return false;
+	auto cast = dyn_cast<arith::SIToFPOp>(*acc.user_begin());
+	if (!cast)
+		return false;
+	SmallVector<Operation *> ops{cast};
+	while (ops.size() < 8) {
+		Operation *next = ops.back()->getNextNode();
+		if (!next || next->getNumOperands() == 0 ||
+			next->getOperand(0) != ops.back()->getResult(0) ||
+			!ops.back()->getResult(0).hasOneUse())
+			return false;
+		ops.push_back(next);
+	}
+	return isa<arith::MulFOp>(ops[1]) && isa<arith::DivFOp>(ops[2]) &&
+		matchPattern(ops[1]->getOperand(1), m_Constant()) &&
+		matchPattern(ops[2]->getOperand(1), m_Constant()) &&
+		isa<math::RoundEvenOp>(ops[3]) && isa<arith::AddFOp>(ops[4]) &&
+		isF32Constant(ops[4]->getOperand(1), 0.0) &&
+		isa<arith::MaximumFOp>(ops[5]) &&
+		isF32Constant(ops[5]->getOperand(1), -128.0) &&
+		isa<arith::MinimumFOp>(ops[6]) &&
+		isF32Constant(ops[6]->getOperand(1), 127.0) &&
+		isa<arith::FPToSIOp>(ops[7]) &&
+		ops[7]->getResult(0).getType().isInteger(8);
+}
+
+static bool isReadOnlyDispatchInput(Value value) {
+	auto load =
+		value.getDefiningOp<IREE::TensorExt::DispatchTensorLoadOp>();
+	if (!load)
+		return false;
+	auto type = dyn_cast<IREE::TensorExt::DispatchTensorType>(
+		load.getSource().getType());
+	return type && type.getAccess() == IREE::TensorExt::TensorAccess::ReadOnly;
+}
+
+// True when no consumer of the matmul needs an i32 or i8 temporary the size of
+// the workgroup: either the accumulator is the dispatch result, or its requant
+// folds into the store and any remaining epilogue can run in the result buffer.
+static bool needsNoStackTemporary(linalg::MatmulOp matmul) {
+	Value acc = matmul->getResult(0);
+	for (bool sawBias = false;;) {
+		if (llvm::none_of(acc.getUsers(), llvm::IsaPred<linalg::LinalgOp>))
+			return !sawBias && acc.hasOneUse() &&
+				isa<IREE::TensorExt::DispatchTensorStoreOp>(*acc.user_begin());
+		if (!acc.hasOneUse())
+			return false;
+		auto generic = dyn_cast<linalg::GenericOp>(*acc.user_begin());
+		if (!generic || generic.getNumDpsInits() != 1 ||
+			generic.getNumLoops() != generic.getNumParallelLoops())
+			return false;
+		OpOperand &use = *acc.use_begin();
+		if (!generic.isDpsInput(&use) ||
+			!generic.getMatchingIndexingMap(&use).isIdentity() ||
+			!generic.getIndexingMapsArray().back().isIdentity())
+			return false;
+		Block &body = generic.getRegion().front();
+		Type outType = getElementTypeOrSelf(generic->getResult(0).getType());
+		if (!sawBias && outType.isInteger(32) &&
+			llvm::hasSingleElement(body.without_terminator()) &&
+			isa<arith::AddIOp>(body.front())) {
+			sawBias = true;
+			acc = generic->getResult(0);
+			continue;
+		}
+		if (!outType.isInteger(8) ||
+			!startsWithFoldableRequant(
+				body.getArgument(use.getOperandNumber())))
+			return false;
+		for (OpOperand *input : generic.getDpsInputOperands())
+			if (input != &use && !isReadOnlyDispatchInput(input->get()))
+				return false;
+		Value result = generic->getResult(0);
+		return result.hasOneUse() &&
+			isa<IREE::TensorExt::DispatchTensorStoreOp>(*result.user_begin());
+	}
+}
+
+// IREE fuses `acc + bias` into the epilogue of a matmul. The store folds in
+// LowerTileToISA expect the bias add as its own i32 op, so peel it back off.
+static void splitBiasAddFromEpilogue(linalg::MatmulOp matmul) {
+	Value acc = matmul->getResult(0);
+	if (!acc.hasOneUse())
+		return;
+	OpOperand &use = *acc.use_begin();
+	auto epilogue = dyn_cast<linalg::GenericOp>(use.getOwner());
+	if (!epilogue || !epilogue.isDpsInput(&use) ||
+		epilogue.getNumDpsInits() != 1 || epilogue.getNumLoops() != 2 ||
+		epilogue.getNumParallelLoops() != 2 ||
+		!epilogue.getMatchingIndexingMap(&use).isIdentity() ||
+		llvm::hasSingleElement(epilogue.getBody()->without_terminator()))
+		return;
+	BlockArgument accArg = epilogue.getMatchingBlockArgument(&use);
+	if (!accArg.hasOneUse())
+		return;
+	auto add = dyn_cast<arith::AddIOp>(*accArg.user_begin());
+	if (!add)
+		return;
+	auto biasArg = dyn_cast<BlockArgument>(
+		add.getLhs() == accArg ? add.getRhs() : add.getLhs());
+	if (!biasArg || biasArg.getOwner() != epilogue.getBody() ||
+		biasArg == accArg || !biasArg.hasOneUse() ||
+		biasArg.getArgNumber() >= epilogue.getNumDpsInputs())
+		return;
+	OpOperand *bias = epilogue.getDpsInputOperand(biasArg.getArgNumber());
+	AffineMap biasMap = epilogue.getMatchingIndexingMap(bias);
+	OpBuilder builder(epilogue);
+	if (!biasMap.isIdentity() &&
+		biasMap != AffineMap::get(2, 0, {builder.getAffineDimExpr(1)},
+					   builder.getContext()))
+		return;
+
+	Location loc = epilogue.getLoc();
+	auto accType = cast<RankedTensorType>(acc.getType());
+	Value empty = builder.create<tensor::EmptyOp>(
+		loc, accType.getShape(), accType.getElementType());
+	AffineMap identity = builder.getMultiDimIdentityMap(2);
+	Value biased =
+		builder
+			.create<linalg::GenericOp>(loc, accType, ValueRange{acc, bias->get()},
+				empty, ArrayRef<AffineMap>{identity, biasMap, identity},
+				epilogue.getIteratorTypesArray(),
+				[](OpBuilder &b, Location l, ValueRange args) {
+					Value sum = b.create<arith::AddIOp>(l, args[0], args[1]);
+					b.create<linalg::YieldOp>(l, sum);
+				})
+			.getResult(0);
+
+	SmallVector<Value> inputs = epilogue.getDpsInputs();
+	SmallVector<AffineMap> maps = epilogue.getIndexingMapsArray();
+	inputs[use.getOperandNumber()] = biased;
+	unsigned biasIndex = biasArg.getArgNumber();
+	add.replaceAllUsesWith(accArg);
+	add.erase();
+	inputs.erase(inputs.begin() + biasIndex);
+	maps.erase(maps.begin() + biasIndex);
+	auto rebuilt = builder.create<linalg::GenericOp>(loc,
+		epilogue.getResultTypes(), inputs, epilogue.getDpsInits(), maps,
+		epilogue.getIteratorTypesArray());
+	rebuilt.getRegion().takeBody(epilogue.getRegion());
+	rebuilt.getBody()->eraseArgument(biasIndex);
+	epilogue->replaceAllUsesWith(rebuilt);
+	epilogue.erase();
+}
+
+// Exact divisors keep every workgroup the same static size.
+static int64_t largestDivisorUpTo(int64_t value, int64_t bound) {
+	for (int64_t d = std::min(value, bound); d > 1; --d)
+		if (value % d == 0)
+			return d;
+	return 1;
+}
+
+#define GEN_PASS_DEF_GEMMINISELECTWORKGROUPTILEPASS
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h.inc"
+
+struct GemminiSelectWorkgroupTilePass final
+	: impl::GemminiSelectWorkgroupTilePassBase<GemminiSelectWorkgroupTilePass> {
+	using Base::Base;
+
+	void runOnOperation() override {
+		SmallVector<linalg::MatmulOp> matmuls;
+		getOperation()->walk([&](linalg::MatmulOp op) {
+			if (op.hasPureTensorSemantics() && getLoweringConfig(op))
+				matmuls.push_back(op);
+		});
+		// Several matmuls in one dispatch share one workgroup loop.
+		if (matmuls.size() != 1)
+			return;
+		linalg::MatmulOp op = matmuls.front();
+		auto bounds = op.getStaticLoopRanges();
+		if (ShapedType::isDynamic(bounds[0]) || ShapedType::isDynamic(bounds[1]))
+			return;
+		splitBiasAddFromEpilogue(op);
+		SmallVector<int64_t> tile{0, 0, 0};
+		if (!needsNoStackTemporary(op))
+			tile = {largestDivisorUpTo(bounds[0], maxTile),
+				largestDivisorUpTo(bounds[1], maxTile), 0};
+		MLIRContext *ctx = &getContext();
+		NamedAttribute distribution(StringAttr::get(ctx, "distribution"),
+			IREE::Codegen::LoweringConfigTilingLevelAttr::get(
+				ctx, tile, ArrayRef<int64_t>{}, ArrayRef<bool>{}));
+		setLoweringConfig(
+			op, IREE::CPU::LoweringConfigAttr::get(ctx, {distribution}));
+	}
 };
 
 } // namespace
+
+std::unique_ptr<Pass> createGemminiSelectWorkgroupTilePass() {
+	return std::make_unique<GemminiSelectWorkgroupTilePass>();
+}
 
 std::unique_ptr<Pass> createGemminiAttachCompilationInfoPass() {
 	return std::make_unique<GemminiAttachCompilationInfoPass>();

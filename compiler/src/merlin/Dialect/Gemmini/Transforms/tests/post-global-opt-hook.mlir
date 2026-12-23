@@ -50,6 +50,53 @@ func.func @main_named(%lhs: tensor<16x32xi8>, %rhs: tensor<64x32xi8>) -> tensor<
   return %0 : tensor<16x64xi32>
 }
 
+func.func @main_f32_named(%lhs: tensor<16x32xf32>, %rhs: tensor<64x32xf32>) -> tensor<16x64xf32> {
+  %c0 = arith.constant 0.0 : f32
+  %empty = tensor.empty() : tensor<16x64xf32>
+  %init = linalg.fill ins(%c0 : f32) outs(%empty : tensor<16x64xf32>) -> tensor<16x64xf32>
+  %0 = linalg.matmul indexing_maps = [#lhs_map, #rhs_map, #out_map]
+      ins(%lhs, %rhs : tensor<16x32xf32>, tensor<64x32xf32>)
+      outs(%init : tensor<16x64xf32>) -> tensor<16x64xf32>
+  return %0 : tensor<16x64xf32>
+}
+
+func.func @main_f32_generic(%lhs: tensor<16x32xf32>, %rhs: tensor<64x32xf32>) -> tensor<16x64xf32> {
+  %c0 = arith.constant 0.0 : f32
+  %empty = tensor.empty() : tensor<16x64xf32>
+  %init = linalg.fill ins(%c0 : f32) outs(%empty : tensor<16x64xf32>) -> tensor<16x64xf32>
+  %0 = linalg.generic
+      {indexing_maps = [#lhs_map, #rhs_map, #out_map],
+       iterator_types = ["parallel", "parallel", "reduction"]}
+      ins(%lhs, %rhs : tensor<16x32xf32>, tensor<64x32xf32>)
+      outs(%init : tensor<16x64xf32>) {
+    ^bb0(%in0: f32, %in1: f32, %acc: f32):
+      %product = arith.mulf %in0, %in1 : f32
+      %sum = arith.addf %acc, %product : f32
+      linalg.yield %sum : f32
+  } -> tensor<16x64xf32>
+  return %0 : tensor<16x64xf32>
+}
+
+func.func @main_f32_conv(%input: tensor<8x8x4xf32>, %filter: tensor<3x3x4x8xf32>) -> tensor<6x6x8xf32> {
+  %c0 = arith.constant 0.0 : f32
+  %empty = tensor.empty() : tensor<6x6x8xf32>
+  %init = linalg.fill ins(%c0 : f32) outs(%empty : tensor<6x6x8xf32>) -> tensor<6x6x8xf32>
+  %0 = linalg.generic
+      {indexing_maps = [
+         affine_map<(d0, d1, d2, d3, d4, d5) -> (d0 + d3, d1 + d4, d5)>,
+         affine_map<(d0, d1, d2, d3, d4, d5) -> (d3, d4, d5, d2)>,
+         affine_map<(d0, d1, d2, d3, d4, d5) -> (d0, d1, d2)>],
+       iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction", "reduction"]}
+      ins(%input, %filter : tensor<8x8x4xf32>, tensor<3x3x4x8xf32>)
+      outs(%init : tensor<6x6x8xf32>) {
+    ^bb0(%in0: f32, %in1: f32, %acc: f32):
+      %product = arith.mulf %in0, %in1 : f32
+      %sum = arith.addf %acc, %product : f32
+      linalg.yield %sum : f32
+  } -> tensor<6x6x8xf32>
+  return %0 : tensor<6x6x8xf32>
+}
+
 func.func @main_fp8(%lhs: tensor<16x32xf8E4M3FN>, %rhs: tensor<64x32xf8E4M3FN>) -> tensor<16x64xbf16> {
   %c0 = arith.constant 0.0 : bf16
   %empty = tensor.empty() : tensor<16x64xbf16>
@@ -73,6 +120,12 @@ func.func @main_fp8(%lhs: tensor<16x32xf8E4M3FN>, %rhs: tensor<64x32xf8E4M3FN>) 
 // CHECK-I8-LABEL: util.func public @main_named
 // CHECK-I8: compilation_info = #iree_codegen.compilation_info
 // CHECK-I8-SAME: merlin-gemmini-legalize-for-llvm-export
+// CHECK-I8-LABEL: util.func public @main_f32_named
+// CHECK-I8-NOT: compilation_info
+// CHECK-I8-LABEL: util.func public @main_f32_generic
+// CHECK-I8-NOT: compilation_info
+// CHECK-I8-LABEL: util.func public @main_f32_conv
+// CHECK-I8-NOT: compilation_info
 
 // CHECK-FP8-LABEL: util.func public @main
 // CHECK-FP8: compilation_info = #iree_codegen.compilation_info
@@ -80,6 +133,12 @@ func.func @main_fp8(%lhs: tensor<16x32xf8E4M3FN>, %rhs: tensor<64x32xf8E4M3FN>) 
 // CHECK-FP8-LABEL: util.func public @main_named
 // CHECK-FP8: compilation_info = #iree_codegen.compilation_info
 // CHECK-FP8-SAME: merlin-gemmini-legalize-for-llvm-export
+// CHECK-FP8-LABEL: util.func public @main_f32_named
+// CHECK-FP8-NOT: compilation_info
+// CHECK-FP8-LABEL: util.func public @main_f32_generic
+// CHECK-FP8-NOT: compilation_info
+// CHECK-FP8-LABEL: util.func public @main_f32_conv
+// CHECK-FP8-NOT: compilation_info
 // CHECK-FP8-LABEL: util.func public @main_fp8
 // CHECK-FP8: compilation_info = #iree_codegen.compilation_info
 // CHECK-FP8-SAME: merlin-gemmini-legalize-for-llvm-export
