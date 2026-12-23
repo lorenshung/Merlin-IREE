@@ -1267,6 +1267,22 @@ static bool isMulAccBody(linalg::GenericOp op) {
 		rhs.getIn() == body.getArgument(1);
 }
 
+// Whether the body is out + in * weight in f32, with `in` f32 or widened to it.
+static bool isFloatMulAccBody(linalg::GenericOp op) {
+	Block &body = op.getRegion().front();
+	auto add = body.getTerminator()->getOperand(0).getDefiningOp<arith::AddFOp>();
+	if (!add || !add.getType().isF32())
+		return false;
+	Value other = add.getLhs() == body.getArgument(2) ? add.getRhs()
+		: add.getRhs() == body.getArgument(2)		  ? add.getLhs()
+													  : Value();
+	auto mul = other ? other.getDefiningOp<arith::MulFOp>() : nullptr;
+	if (!mul || mul.getRhs() != body.getArgument(1))
+		return false;
+	auto widen = mul.getLhs().getDefiningOp<arith::ExtFOp>();
+	return (widen ? widen.getIn() : mul.getLhs()) == body.getArgument(0);
+}
+
 // Rewrites a 1x1 int8 convolution, which IREE spells as
 //   feat (h*s, w*s, c), weight (c, f) or (f, c) -> out (h, w, f),
 // to a matmul over flattened pixels. A stride only selects pixels, so it becomes
@@ -1394,9 +1410,11 @@ static bool feedsBiasedInt8Store(linalg::GenericOp conv) {
 	return false;
 }
 
-// Rewrites an int8 convolution that the convolution loop cannot store, because
-// it has no bias or keeps its i32 result, to a matmul over gathered windows:
+// Rewrites two kinds of convolution to a matmul over gathered windows:
 //   feat (h*s + y, w*s + x, c), weight (y, x, c, f) -> out (h, w, f).
+// One is an int8 convolution that the convolution loop cannot store, because it
+// has no bias or keeps its i32 result. The other is an fp32 convolution, which
+// runs on Rocket and would jump a whole row of filters between multiplies.
 struct GatherConvWindowsToMatmulPattern final
 	: OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
@@ -1418,10 +1436,15 @@ struct GatherConvWindowsToMatmulPattern final
 		auto outType =
 			dyn_cast<RankedTensorType>(conv.getDpsInits()[0].getType());
 		if (!featType || !weightType || !outType || !featType.hasStaticShape() ||
-			!weightType.hasStaticShape() || !outType.hasStaticShape() ||
-			!featType.getElementType().isInteger(8) ||
-			!weightType.getElementType().isInteger(8) ||
-			!outType.getElementType().isInteger(32))
+			!weightType.hasStaticShape() || !outType.hasStaticShape())
+			return failure();
+		bool isInt8 = featType.getElementType().isInteger(8) &&
+			weightType.getElementType().isInteger(8) &&
+			outType.getElementType().isInteger(32) && isMulAccBody(conv) &&
+			!feedsBiasedInt8Store(conv);
+		bool isFloat = weightType.getElementType().isF32() &&
+			outType.getElementType().isF32() && isFloatMulAccBody(conv);
+		if (!isInt8 && !isFloat)
 			return failure();
 
 		MLIRContext *ctx = rewriter.getContext();
@@ -1429,8 +1452,7 @@ struct GatherConvWindowsToMatmulPattern final
 		bindDims(ctx, h, w, f, y, x, c);
 		SmallVector<AffineMap> maps = conv.getIndexingMapsArray();
 		if (maps[1] != AffineMap::get(6, 0, {y, x, c, f}, ctx) ||
-			maps[2] != AffineMap::get(6, 0, {h, w, f}, ctx) ||
-			!isMulAccBody(conv) || feedsBiasedInt8Store(conv))
+			maps[2] != AffineMap::get(6, 0, {h, w, f}, ctx))
 			return failure();
 
 		// The windows drop the filter dimension from the feature map.
@@ -1445,7 +1467,7 @@ struct GatherConvWindowsToMatmulPattern final
 
 		Location loc = conv.getLoc();
 		Value empty = rewriter.create<tensor::EmptyOp>(
-			loc, windowShape, featType.getElementType());
+			loc, windowShape, weightType.getElementType());
 		SmallVector<AffineMap> copyMaps{
 			windowMap, rewriter.getMultiDimIdentityMap(5)};
 		SmallVector<utils::IteratorType> copyLoops(5, parallel);
@@ -1453,7 +1475,11 @@ struct GatherConvWindowsToMatmulPattern final
 							.create<linalg::GenericOp>(loc, empty.getType(),
 								feat, empty, copyMaps, copyLoops,
 								[](OpBuilder &b, Location l, ValueRange args) {
-									b.create<linalg::YieldOp>(l, args[0]);
+									Value v = args[0];
+									if (v.getType() != args[1].getType())
+										v = b.create<arith::ExtFOp>(
+											l, args[1].getType(), v);
+									b.create<linalg::YieldOp>(l, v);
 								})
 							.getResult(0);
 		SmallVector<ReassociationIndices> pixels = {{0, 1}, {2}};

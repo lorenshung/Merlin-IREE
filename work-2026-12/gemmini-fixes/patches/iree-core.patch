@@ -174,3 +174,58 @@
    IREE_TRACE_ZONE_END(z0);
  }
  
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/LLVMCPUTileAndFuseProducerConsumer.cpp b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/LLVMCPUTileAndFuseProducerConsumer.cpp
+index 0d26f70..9438aef 100644
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/LLVMCPUTileAndFuseProducerConsumer.cpp
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/LLVMCPUTileAndFuseProducerConsumer.cpp
+@@ -174,6 +174,12 @@ tileRootAndFuseProducerConsumer(IRRewriter &rewriter, TilingInterface rootOp,
+     // Do not fuse destination operands if onlyFuseProducerInputOperands is
+     // true.
+     bool shouldFuse = !(onlyFuseProducerInputOperands && isDestinationOperand);
++    // A reduction loop reads the same slice of this producer on every step when
++    // the slice never moves. Fusing it would recompute the producer each time.
++    if (onlyFuseProducerInputOperands &&
++        llvm::all_of(candidateSliceOp.getMixedOffsets(), isZeroInteger)) {
++      shouldFuse = false;
++    }
+     if (shouldFuse) {
+       return scf::SCFTileAndFuseOptions::ControlFnResult{
+           yieldProducerReplacement};
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/test/tile_and_fuse_producer_consumer_anchoring_root_op.mlir b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/test/tile_and_fuse_producer_consumer_anchoring_root_op.mlir
+index 220f9fa..80fc4e0 100644
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/test/tile_and_fuse_producer_consumer_anchoring_root_op.mlir
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/test/tile_and_fuse_producer_consumer_anchoring_root_op.mlir
+@@ -104,6 +104,33 @@ func.func @dequant_avgpool(%arg0: tensor<1x320x65x65xi8>) -> tensor<1x320x1x1xf3
+ 
+ // -----
+ 
++// The maximum does not depend on the reduction loop, so it stays outside.
++#config = #iree_cpu.lowering_config<distribution = [0, 0], vector_reduction = [0, 2]>
++#map = affine_map<(d0, d1) -> (d0, d1)>
++#map1 = affine_map<(d0, d1) -> (d0)>
++func.func @softmax_sum(%arg0: tensor<?x91xf32>, %max_init: tensor<?xf32>, %sum_init: tensor<?xf32>) -> tensor<?xf32> {
++  %max = linalg.generic {indexing_maps = [#map, #map1], iterator_types = ["parallel", "reduction"]} ins(%arg0 : tensor<?x91xf32>) outs(%max_init : tensor<?xf32>) {
++  ^bb0(%in: f32, %out: f32):
++    %0 = arith.maxnumf %in, %out : f32
++    linalg.yield %0 : f32
++  } -> tensor<?xf32>
++  %sum = linalg.generic {indexing_maps = [#map, #map1, #map1], iterator_types = ["parallel", "reduction"]} ins(%arg0, %max : tensor<?x91xf32>, tensor<?xf32>) outs(%sum_init : tensor<?xf32>) attrs = {lowering_config = #config} {
++  ^bb0(%in: f32, %in_0: f32, %out: f32):
++    %0 = arith.subf %in, %in_0 : f32
++    %1 = math.exp %0 : f32
++    %2 = arith.addf %1, %out : f32
++    linalg.yield %2 : f32
++  } -> tensor<?xf32>
++  return %sum : tensor<?xf32>
++}
++// CHECK-REDUCTION-LABEL: func.func @softmax_sum(
++// CHECK-REDUCTION:         arith.maxnumf
++// CHECK-REDUCTION:         scf.for
++// CHECK-REDUCTION-NOT:       arith.maxnumf
++// CHECK-REDUCTION:           math.exp
++
++// -----
++
+ // Silently bail in the case of no root op.
+ func.func @silently_bail_no_root_op(%arg0: tensor<1x2x1x2xi8>, %arg1: tensor<1x2x4x2xi8>, %arg2: tensor<1x1x1x4xi32>) -> tensor<1x1x1x4xi32> {
+   %c1794_i32 = arith.constant 1794 : i32
