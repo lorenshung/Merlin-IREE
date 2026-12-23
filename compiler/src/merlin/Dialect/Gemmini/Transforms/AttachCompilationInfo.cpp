@@ -41,6 +41,7 @@
 #include "mlir/Dialect/Linalg/IR/LinalgInterfaces.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "llvm/Support/raw_ostream.h"
 
 namespace mlir::iree_compiler::Gemmini {
@@ -54,6 +55,35 @@ namespace mlir::iree_compiler::Gemmini {
 // img2col` to be REMOVED from the preprocessing pipeline so convs survive
 // to this point as linalg.generic 6-loop ops.
 static constexpr bool kAttachOnConv2D = true;
+
+static bool hasGemminiMatmulElementTypes(
+	Value lhs, Value rhs, Value out, bool enableFP8Matmul) {
+	auto lhsType = dyn_cast<ShapedType>(lhs.getType());
+	auto rhsType = dyn_cast<ShapedType>(rhs.getType());
+	auto outType = dyn_cast<ShapedType>(out.getType());
+	if (!lhsType || !rhsType || !outType)
+		return false;
+
+	Type lhsElemType = lhsType.getElementType();
+	Type rhsElemType = rhsType.getElementType();
+	Type outElemType = outType.getElementType();
+	bool isInt8Path = lhsElemType.isSignlessInteger(8) &&
+		rhsElemType.isSignlessInteger(8) && outElemType.isSignlessInteger(32);
+	bool isFP8Path = enableFP8Matmul && isa<Float8E4M3FNType>(lhsElemType) &&
+		isa<Float8E4M3FNType>(rhsElemType) &&
+		(outElemType.isBF16() || outElemType.isF32());
+	return isInt8Path || isFP8Path;
+}
+
+static bool hasGemminiConvElementTypes(Value input, Value filter, Value out) {
+	auto inputType = dyn_cast<ShapedType>(input.getType());
+	auto filterType = dyn_cast<ShapedType>(filter.getType());
+	auto outType = dyn_cast<ShapedType>(out.getType());
+	return inputType && filterType && outType &&
+		inputType.getElementType().isSignlessInteger(8) &&
+		filterType.getElementType().isSignlessInteger(8) &&
+		outType.getElementType().isSignlessInteger(32);
+}
 
 static bool looksLikeConv2DGeneric(linalg::GenericOp op) {
 	auto iters = op.getIteratorTypesArray();
@@ -106,17 +136,20 @@ static bool looksLikeMatmulLikeGeneric(linalg::GenericOp op) {
 	if (maps.back().getNumResults() != 3)
 		return false;
 	// 2D weight + 3D feature map — matmul-like shape.
-	if (op.getNumDpsInputs() < 2)
+	if (op.getNumDpsInputs() < 2 || op.getNumDpsInits() != 1)
 		return false;
 	auto featTy = dyn_cast<RankedTensorType>(op.getDpsInputs()[0].getType());
 	auto wTy = dyn_cast<RankedTensorType>(op.getDpsInputs()[1].getType());
-	if (!featTy || !wTy)
+	auto outTy = dyn_cast<RankedTensorType>(op.getDpsInits()[0].getType());
+	if (!featTy || !wTy || !outTy)
 		return false;
-	if (featTy.getRank() != 3 || wTy.getRank() != 2)
+	if (featTy.getRank() != 3 || wTy.getRank() != 2 || outTy.getRank() != 3)
 		return false;
 	if (!featTy.getElementType().isSignlessInteger(8))
 		return false;
 	if (!wTy.getElementType().isSignlessInteger(8))
+		return false;
+	if (!outTy.getElementType().isSignlessInteger(32))
 		return false;
 	return true;
 }
@@ -148,11 +181,11 @@ static bool looksLikeMatmulLikeGeneric(linalg::GenericOp op) {
 static std::string buildGemminiDispatchPipeline(int64_t dim, int64_t addrLen,
 	int64_t accRows, int64_t bankRows, int64_t elemBits, int64_t accBits,
 	int64_t mxFormat, llvm::StringRef commandIssue, int64_t mmioBase,
-	bool loopWs, bool dispatchDebug) {
+	int64_t dataflow, bool loopWs, bool dispatchDebug) {
 	std::string result;
 	llvm::raw_string_ostream os(result);
 	os << "iree-codegen-llvmcpu-bufferization-pipeline,"
-		  "gemmini-lower-tile-to-isa,"
+		  "gemmini-lower-tile-to-isa{dataflow=" << dataflow << "},"
 		  "canonicalize,"
 		  "cse,"
 		  "iree-codegen-erase-hal-descriptor-type-from-memref,"
@@ -236,6 +269,8 @@ struct GemminiAttachCompilationInfoPass final
 
 	explicit GemminiAttachCompilationInfoPass(
 		const GemminiTransformOptions &transformOpts) {
+		enableFP8Matmul = transformOpts.enableFP8Matmul;
+		this->dataflow = static_cast<int64_t>(transformOpts.defaultDataflow);
 		this->dim = transformOpts.target.dim;
 		this->addrLen = transformOpts.target.addrLen;
 		this->accRows = transformOpts.target.accRows;
@@ -252,6 +287,12 @@ struct GemminiAttachCompilationInfoPass final
 	}
 
 	void runOnOperation() override {
+		// The pass pipeline encoded below is materialized only later, while
+		// executable translation may already be inside a pass-manager worker.
+		// Load Gemmini now at the ordinary post-global-optimization hook so
+		// those dynamically materialized passes can create gemmini.* ops
+		// without trying to load a dialect from inside an active pipeline.
+		getContext().getOrLoadDialect<GemminiDialect>();
 		FunctionOpInterface func = getOperation();
 		std::string pipelineString =
 			buildGemminiDispatchPipeline(this->dim.getValue(),
@@ -259,7 +300,8 @@ struct GemminiAttachCompilationInfoPass final
 				this->bankRows.getValue(), this->elemBits.getValue(),
 				this->accBits.getValue(), this->mxFormat.getValue(),
 				this->commandIssue.getValue(), this->mmioBase.getValue(),
-				this->loopWs.getValue(), this->dispatchDebug.getValue());
+				this->dataflow.getValue(), this->loopWs.getValue(),
+				this->dispatchDebug.getValue());
 		IREE::Codegen::CompilationInfoAttr info = buildCompilationInfo(
 			&getContext(), pipelineString, this->dim.getValue());
 		// Attach to named linalg.matmul ops AND to linalg.generic ops that
@@ -268,13 +310,24 @@ struct GemminiAttachCompilationInfoPass final
 		// disabled). Other linalg.generic ops (e.g. fills, elementwise)
 		// don't trigger our pipeline.
 		func.walk([&](Operation *op) {
-			if (isa<linalg::MatmulOp>(op)) {
-				setCompilationInfo(op, info);
+			if (auto matmul = dyn_cast<linalg::MatmulOp>(op)) {
+				if (matmul.getNumDpsInputs() == 2 &&
+					matmul.getNumDpsInits() == 1 &&
+					hasGemminiMatmulElementTypes(matmul.getDpsInputs()[0],
+						matmul.getDpsInputs()[1], matmul.getDpsInits()[0],
+						enableFP8Matmul)) {
+					setCompilationInfo(op, info);
+				}
 				return;
 			}
 			if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
 				// Matmul-shaped generic (M×K · K×N).
-				if (linalg::isaContractionOpInterface(generic)) {
+				if (generic.getNumDpsInputs() >= 2 &&
+					generic.getNumDpsInits() == 1 &&
+					linalg::isaContractionOpInterface(generic) &&
+					hasGemminiMatmulElementTypes(generic.getDpsInputs()[0],
+						generic.getDpsInputs()[1], generic.getDpsInits()[0],
+						enableFP8Matmul)) {
 					setCompilationInfo(op, info);
 					return;
 				}
@@ -283,7 +336,11 @@ struct GemminiAttachCompilationInfoPass final
 				// loop_conv_ws RoCC opcodes inside the dispatch.
 				// MaterializeUserConfigsPass propagates this
 				// compilation_info to the dispatch func.
-				if (kAttachOnConv2D && looksLikeConv2DGeneric(generic)) {
+				if (kAttachOnConv2D && looksLikeConv2DGeneric(generic) &&
+					generic.getNumDpsInputs() >= 2 &&
+					generic.getNumDpsInits() == 1 &&
+					hasGemminiConvElementTypes(generic.getDpsInputs()[0],
+						generic.getDpsInputs()[1], generic.getDpsInits()[0])) {
 					setCompilationInfo(op, info);
 					return;
 				}
@@ -298,6 +355,9 @@ struct GemminiAttachCompilationInfoPass final
 			}
 		});
 	}
+
+  private:
+	bool enableFP8Matmul = false;
 };
 
 } // namespace

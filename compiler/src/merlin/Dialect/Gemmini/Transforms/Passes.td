@@ -65,6 +65,10 @@ def GemminiLowerTileToISAPass :
     "mlir::arith::ArithDialect",
     "mlir::memref::MemRefDialect"
   ];
+  let options = [
+    Option<"dataflow", "dataflow", "int64_t", /*default=*/"0",
+           "Default matmul dataflow (0=OS, 1=WS).">
+  ];
 }
 
 def GemminiLegalizeForLLVMExportPass :
@@ -168,6 +172,8 @@ def GemminiAttachCompilationInfoPass :
   // Defaults match Spike libgemmini.so. See LegalizeForLLVMExport.cpp for
   // why each parameter matters.
   let options = [
+    Option<"dataflow", "dataflow", "int64_t", /*default=*/"0",
+           "Default matmul dataflow forwarded to dispatch lowering.">,
     Option<"dim", "dim", "int64_t", /*default=*/"16",
            "Systolic array side length (DIM).">,
     Option<"addrLen", "addr-len", "int64_t", /*default=*/"32",

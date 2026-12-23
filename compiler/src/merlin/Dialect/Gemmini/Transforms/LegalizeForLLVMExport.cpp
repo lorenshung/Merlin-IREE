@@ -76,10 +76,21 @@ scale_t_bits scale_t_to_scale_t_bits(scale_t x) {
 
 // This function is used to insert a fence operation to ensure that the
 // NPU and CPU memory operations are executed in the correct order.
-// Use sequentially consistent ordering for strongest memory guarantee.
+//
+// LLVM's seq_cst FenceOp lowers to `fence rw, rw` on RISC-V. Gemmini's DMA
+// participates in the I/O predecessor/successor sets, and the canonical
+// libgemmini synchronization primitive is the unqualified `fence` instruction
+// (`fence iorw, iorw`). The narrower LLVM fence allowed a CPU epilogue in the
+// same dispatch to read an MVOUT destination before Gemmini completed it.
 void insertFence(Location loc, ConversionPatternRewriter &rewriter) {
-	auto ordering = LLVM::AtomicOrdering::seq_cst;
-	rewriter.create<LLVM::FenceOp>(loc, ordering);
+	auto asmDialect = LLVM::AsmDialectAttr::get(
+		rewriter.getContext(), LLVM::AsmDialect::AD_ATT);
+	LLVM::InlineAsmOp::create(rewriter, loc,
+		/*resultTypes=*/TypeRange(), /*operands=*/ValueRange(),
+		/*asm_string=*/"fence", /*constraints=*/"",
+		/*has_side_effects=*/true, /*is_align_stack=*/false,
+		LLVM::TailCallKind::None, asmDialect,
+		/*operand_attrs=*/ArrayAttr());
 }
 
 // FIX (2026-05-19) — gemmini-subspan-offset-dropped: when the memref
@@ -700,10 +711,168 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 		bool aTranspose, bool bTranspose, bool fullC, bool lowD, bool noBias,
 		bool repeatingBias, int act, TileMatMulOp &tileMatMulOp,
 		ConversionPatternRewriter &rewriter) const {
+		// The target's narrow-output LoopMatmulStC requires I and J tile
+		// counts to be multiples of tilesPerMxBlock (2 for DIM=16).  That is
+		// not true for general edge tiles.  Use the canonical explicit WS
+		// sequence from gemmini.h::sp_tiled_matmul_ws instead: MVIN3(D),
+		// MVIN2(B), MVIN(A), PRELOAD/COMPUTE with a garbage D operand, and
+		// MVOUT after the final K tile.  This keeps weight-stationary
+		// semantics (required when hardcode_d_to_garbage_addr=true) without
+		// relying on the LOOP_WS controller's MX-block store restriction.
+		const uint32_t aSpAddrStart = 0;
+		const uint32_t bSpAddrStart = BANK_NUM * bankRows - k * j * dim;
+		const uint32_t dSpAddrStart = 1u << (addrLen - 1);
+		const uint32_t cSpAddrStart =
+			(3u << (addrLen - 2)) | ((uint32_t)fullC << (addrLen - 3));
+		const size_t maxBlockLen =
+			clampSingleBlockMvin ? 1u : (MAX_BYTES / (dim * sizeOfElemT));
+		const size_t maxBlockLenAcc =
+			clampSingleBlockMvin ? 1u : (MAX_BYTES / (dim * sizeOfAccT));
+		const size_t aBlocks = aTranspose ? std::min(i, maxBlockLen)
+											: std::min(k, maxBlockLen);
+		const size_t bBlocks = bTranspose ? std::min(k, maxBlockLen)
+											: std::min(j, maxBlockLen);
+		const size_t dBlocks =
+			lowD ? std::min(j, maxBlockLen) : std::min(j, maxBlockLenAcc);
+		const size_t cBlocks = fullC ? 1u : std::min(j, maxBlockLen);
+		const size_t sizeofD = lowD ? sizeOfElemT : sizeOfAccT;
+		const size_t sizeofC = fullC ? sizeOfAccT : sizeOfElemT;
+		Location loc = a.getLoc();
+		const bool dAddrNull = llvm::dyn_cast<arith::ConstantOp>(d.getDefiningOp()) &&
+			getNumberFromValue(d) == 0;
+		const bool cAddrNull = llvm::dyn_cast<arith::ConstantOp>(c.getDefiningOp()) &&
+			getNumberFromValue(c) == 0;
 
-		gemminiLoopWs(i, j, k, padI, padJ, padK, a, b, d, c, strideA, strideB,
-			repeatingBias ? 0 : strideD, strideC, aTranspose, bTranspose, fullC,
-			lowD, !noBias, act, tileMatMulOp, rewriter);
+		// Make preceding CPU stores (notably synthesized zero bias) visible to
+		// Gemmini DMA before the first load.
+		insertFence(loc, rewriter);
+
+		if (!dAddrNull && !noBias) {
+			for (size_t ii = 0; ii < i; ++ii) {
+				const size_t rows = dim - (ii == i - 1 ? padI : 0);
+				for (size_t jj = 0; jj < j; jj += dBlocks) {
+					const size_t biasRow = repeatingBias ? 0 : ii;
+					const size_t offset =
+						(biasRow * strideD + jj) * dim * sizeofD;
+					const uint32_t spAddr =
+						dSpAddrStart + (ii * j + jj) * dim;
+					const size_t blocks = std::min(dBlocks, j - jj);
+					const size_t cols =
+						blocks * dim - (jj + blocks >= j ? padJ : 0);
+					gemminiMvinOffset<Mvin3IntrOp>(
+						d, offset, spAddr, cols, rows, addrLen, rewriter);
+				}
+			}
+		}
+
+		for (size_t kk = 0; kk < k; ++kk) {
+			for (size_t jj = 0; jj < j; ++jj) {
+				for (size_t ii = 0; ii < i; ++ii) {
+					const uint32_t aSpAddr = aTranspose
+						? aSpAddrStart + (kk * i + ii) * dim
+						: aSpAddrStart + (ii * k + kk) * dim;
+					const uint32_t bSpAddr = bTranspose
+						? bSpAddrStart + (jj * k + kk) * dim
+						: bSpAddrStart + (kk * j + jj) * dim;
+					const uint32_t cSpAddr = cSpAddrStart + (ii * j + jj) * dim;
+
+					if (aTranspose) {
+						if (jj == 0 && ii % aBlocks == 0) {
+							const size_t blocks = std::min(aBlocks, i - ii);
+							const size_t offset =
+								(kk * strideA + ii) * dim * sizeOfElemT;
+							const size_t cols = blocks * dim -
+								(ii + blocks >= i ? padI : 0);
+							const size_t rows = dim - (kk == k - 1 ? padK : 0);
+							gemminiMvinOffset(
+								a, offset, aSpAddr, cols, rows, addrLen, rewriter);
+						}
+					} else if (jj == 0 && kk % aBlocks == 0) {
+						const size_t blocks = std::min(aBlocks, k - kk);
+						const size_t offset =
+							(ii * strideA + kk) * dim * sizeOfElemT;
+						const size_t cols =
+							blocks * dim - (kk + blocks >= k ? padK : 0);
+						const size_t rows = dim - (ii == i - 1 ? padI : 0);
+						gemminiMvinOffset(
+							a, offset, aSpAddr, cols, rows, addrLen, rewriter);
+					}
+
+					if (bTranspose) {
+						if (ii == 0 && kk % bBlocks == 0) {
+							const size_t blocks = std::min(bBlocks, k - kk);
+							const size_t offset =
+								(jj * strideB + kk) * dim * sizeOfElemT;
+							const size_t cols = blocks * dim -
+								(kk + blocks >= k ? padK : 0);
+							const size_t rows = dim - (jj == j - 1 ? padJ : 0);
+							gemminiMvinOffset<Mvin2IntrOp>(
+								b, offset, bSpAddr, cols, rows, addrLen, rewriter);
+						}
+					} else if (ii == 0 && jj % bBlocks == 0) {
+						const size_t blocks = std::min(bBlocks, j - jj);
+						const size_t offset =
+							(kk * strideB + jj) * dim * sizeOfElemT;
+						const size_t cols =
+							blocks * dim - (jj + blocks >= j ? padJ : 0);
+						const size_t rows = dim - (kk == k - 1 ? padK : 0);
+						gemminiMvinOffset<Mvin2IntrOp>(
+							b, offset, bSpAddr, cols, rows, addrLen, rewriter);
+					}
+
+					uint32_t outSpAddr = cSpAddr;
+					const bool noBiasNewMatrix = noBias && !dAddrNull && kk == 0;
+					if (noBiasNewMatrix)
+						outSpAddr &= ~(1u << (addrLen - 2));
+					const uint32_t preSpAddr = ii == 0 ? bSpAddr : GARBAGE_ADDR;
+					const size_t aCols = dim - (kk == k - 1 ? padK : 0);
+					const size_t aRows = dim - (ii == i - 1 ? padI : 0);
+					const size_t bCols = dim - (jj == j - 1 ? padJ : 0);
+					const size_t bRows = dim - (kk == k - 1 ? padK : 0);
+					const size_t cCols = bCols;
+					const size_t cRows = aRows;
+					auto constant = [&](uint64_t value) {
+						return rewriter.create<arith::ConstantOp>(
+							loc, rewriter.getI64IntegerAttr(value));
+					};
+					Value preAddrOp = constant(preSpAddr);
+					Value outAddrOp = constant(outSpAddr);
+					Value bRowsOp = constant(bRows);
+					Value bColsOp = constant(bCols);
+					Value cRowsOp = constant(cRows);
+					Value cColsOp = constant(cCols);
+					rewriter.create<PreloadOp>(loc, preAddrOp, outAddrOp,
+						bRowsOp, bColsOp, cRowsOp, cColsOp);
+					Value aAddrOp = constant(aSpAddr);
+					Value garbageOp = constant(GARBAGE_ADDR);
+					Value aRowsOp = constant(aRows);
+					Value aColsOp = constant(aCols);
+					Value dimOp = constant(dim);
+					if (ii == 0) {
+						rewriter.create<ComputePreloadedOp>(loc, aAddrOp, garbageOp,
+							aRowsOp, aColsOp, dimOp, dimOp);
+					} else {
+						rewriter.create<ComputeAccumulatedOp>(loc, aAddrOp, garbageOp,
+							aRowsOp, aColsOp, dimOp, dimOp);
+					}
+
+					if (!cAddrNull && kk == k - 1 &&
+						(act != LAYERNORM && act != SOFTMAX) &&
+						(jj == j - 1 || jj % cBlocks == cBlocks - 1)) {
+						const size_t roundedJ = (jj / cBlocks) * cBlocks;
+						const size_t blocks = std::min(cBlocks, j - roundedJ);
+						const size_t offset =
+							(ii * strideC + roundedJ) * dim * sizeofC;
+						const uint32_t roundedCSpAddr =
+							cSpAddrStart + (ii * j + roundedJ) * dim;
+						const size_t cols = blocks * dim -
+							(roundedJ + blocks >= j ? padJ : 0);
+						gemminiMvoutOffset(c, offset, roundedCSpAddr, cols, cRows,
+							addrLen, rewriter);
+					}
+				}
+			}
+		}
 	}
 
 	// Tiling functions
@@ -3504,6 +3673,9 @@ struct GemminiLegalizeForLLVMExportPass final
 	}
 
 	void runOnOperation() override {
+		// See LowerTileToISA: this pass also runs from a textual executable
+		// pipeline, potentially in a fresh worker MLIRContext.
+		getContext().getOrLoadDialect<GemminiDialect>();
 		auto func = getOperation();
 		MLIRContext *ctx = &getContext();
 
