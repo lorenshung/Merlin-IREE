@@ -227,7 +227,7 @@ static bool isMaximumFPoolBody(linalg::GenericOp op) {
 	return count == 1;
 }
 
-static tensor::PadOp lookThroughPad(Value &value) {
+static tensor::PadOp lookThroughMaxPoolPad(Value &value) {
 	auto pad = value.getDefiningOp<tensor::PadOp>();
 	if (!pad || !pad.getResult().hasOneUse() || !pad.getType().hasStaticShape())
 		return nullptr;
@@ -304,7 +304,7 @@ struct ConvertDequantMaxPoolQuantPattern final
 		// its native layout.
 		for (int idx = 0; idx < 2; ++idx) {
 			Value v = poolOp.getDpsInputs()[idx];
-			tensor::PadOp candidatePad = lookThroughPad(v);
+			tensor::PadOp candidatePad = lookThroughMaxPoolPad(v);
 			auto producer = v.getDefiningOp<linalg::GenericOp>();
 			if (!producer)
 				continue;
@@ -319,7 +319,7 @@ struct ConvertDequantMaxPoolQuantPattern final
 					candidateTranspose = producer;
 					source = producer.getDpsInputs()[0];
 					if (!candidatePad)
-						candidatePad = lookThroughPad(source);
+						candidatePad = lookThroughMaxPoolPad(source);
 					producer = source.getDefiningOp<linalg::GenericOp>();
 					if (!producer)
 						continue;
@@ -1544,12 +1544,15 @@ struct SumToMatmulPattern final : OpInterfaceRewritePattern<linalg::LinalgOp> {
 
 	static constexpr int64_t kMaxCountedIterations = 1 << 24;
 
-	// Rough cycles for an MxK by KxN product on a 16x16 array: each block of
-	// weights takes 16 cycles to load and at least 16 to use, and the operands
-	// arrive at 16 bytes per cycle.
+	static constexpr int64_t kDim = 16;
+
+	// Rough cycles for an MxK by KxN product: each block of weights takes kDim
+	// cycles to load and at least kDim to use, and the operands arrive at kDim
+	// bytes per cycle.
 	static int64_t matmulCycles(int64_t m, int64_t k, int64_t n) {
-		int64_t weightBlocks = llvm::divideCeil(k, 16) * llvm::divideCeil(n, 16);
-		return weightBlocks * (16 + llvm::alignTo(m, 16)) + (m * k + k * n) / 16;
+		int64_t weightBlocks = llvm::divideCeil(k, kDim) * llvm::divideCeil(n, kDim);
+		return weightBlocks * (kDim + llvm::alignTo(m, kDim)) +
+			(m * k + k * n) / kDim;
 	}
 	static constexpr int64_t kScalarCyclesPerElement = 4;
 

@@ -245,6 +245,8 @@ namespace {
 // successfully. The IREE dispatch distributor splits the matmul across
 // output workgroups. Divisor tiles also bound N and avoid partial tiles;
 // the reduction dimension remains whole.
+static constexpr int64_t kNoWorkgroupTiles = 0;
+
 static IREE::Codegen::CompilationInfoAttr buildCompilationInfo(
 	MLIRContext *ctx, StringRef pipelineString, int64_t dim,
     int64_t nTile = 0) {
@@ -353,7 +355,7 @@ struct GemminiAttachCompilationInfoPass final
 				if (isStandaloneInt8Sum(generic)) {
 					setCompilationInfo(op,
 						buildCompilationInfo(
-							&getContext(), pipelineString, /*dim=*/0));
+							&getContext(), pipelineString, kNoWorkgroupTiles));
 					return;
 				}
 				// Matmul-shaped generic (M×K · K×N).
@@ -378,7 +380,7 @@ struct GemminiAttachCompilationInfoPass final
 						generic.getDpsInputs()[1], generic.getDpsInits()[0])) {
 					setCompilationInfo(op,
 						buildCompilationInfo(
-							&getContext(), pipelineString, /*dim=*/0));
+							&getContext(), pipelineString, kNoWorkgroupTiles));
 					return;
 				}
 				// Opt#G — yolov8n matmul_like_* 4D-QDQ form (img2col'd
@@ -418,7 +420,7 @@ static bool isReadOnlyDispatchInput(Value value) {
 	return type && type.getAccess() == IREE::TensorExt::TensorAccess::ReadOnly;
 }
 
-static bool needsNoStackTemporary(linalg::MatmulOp matmul) {
+static bool writesDirectlyToOutput(linalg::MatmulOp matmul) {
 	Value acc = matmul->getResult(0);
 	for (bool sawBias = false;;) {
 		if (llvm::none_of(acc.getUsers(), llvm::IsaPred<linalg::LinalgOp>))
@@ -553,7 +555,7 @@ struct GemminiSelectWorkgroupTilePass final
 			return;
 		splitBiasAddFromEpilogue(op);
 		SmallVector<int64_t> tile{0, 0, 0};
-		if (!needsNoStackTemporary(op))
+		if (!writesDirectlyToOutput(op))
 			tile = {largestDivisorUpTo(bounds[0], maxTile),
 				largestDivisorUpTo(bounds[1], maxTile), 0};
 		MLIRContext *ctx = &getContext();

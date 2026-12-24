@@ -77,6 +77,8 @@ struct FoldIdentityRequant final : OpRewritePattern<arith::FPToSIOp> {
 	}
 };
 
+// Collects the i8 values that `value` is computed from. Returns false if it also
+// depends on anything else that is not a constant.
 static bool collectInt8Leaves(
 	Value value, Block *body, llvm::SmallSetVector<Value, 2> &leaves) {
 	Operation *def = value.getDefiningOp();
@@ -170,9 +172,11 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 		auto module = op->getParentOfType<ModuleOp>();
 		if (!llvm::hasSingleElement(module.getOps<FunctionOpInterface>()))
 			return failure();
+		// Rocket divides floats slowly, so only a body that divides gets a table.
+		bool isSlow = llvm::any_of(
+			*body, [](Operation &o) { return isa<arith::DivFOp>(o); });
 		int64_t entries = leaves.size() == 1 ? 256 : 65536;
-		if (outType.getNumElements() < entries ||
-			llvm::none_of(*body, [](Operation &o) { return isa<arith::DivFOp>(o); }))
+		if (outType.getNumElements() < entries || !isSlow)
 			return failure();
 
 		SmallVector<int8_t> table(entries);
@@ -1566,6 +1570,7 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 		}
 
 
+		// Search before creating the allocas below, which would end the search.
 		linalg::FillOp zeroInitializer = findZeroInitializer(op, out);
 		Location loc = op.getLoc();
 

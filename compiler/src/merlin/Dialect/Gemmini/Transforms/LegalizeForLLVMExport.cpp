@@ -3564,7 +3564,8 @@ struct LinearValue {
 	SmallVector<double> coeffs;
 	double constant = 0;
 	double lo = -INFINITY, hi = INFINITY;
-	int64_t inexactOps = 0;
+	// Float roundings that a single scaled load would not repeat.
+	int64_t extraRoundings = 0;
 	bool scaled = false;
 	bool rounded = false;
 
@@ -3590,14 +3591,14 @@ static std::optional<LinearValue> combine(
 	for (auto [x, y] : llvm::zip_equal(r.coeffs, b.coeffs))
 		x += sign * y;
 	r.constant += sign * b.constant;
-	r.inexactOps += b.inexactOps + (a.scaled || b.scaled);
+	r.extraRoundings += b.extraRoundings + (a.scaled || b.scaled);
 	r.scaled |= b.scaled;
 	return r;
 }
 
 static std::optional<LinearValue> clampValue(
 	const LinearValue &a, const LinearValue &bound, bool isMax) {
-	bool settled = a.rounded || (!a.scaled && !a.inexactOps);
+	bool settled = a.rounded || (!a.scaled && !a.extraRoundings);
 	if (!bound.isConstant() || !settled)
 		return std::nullopt;
 	LinearValue r = a;
@@ -3675,7 +3676,7 @@ static std::optional<LinearValue> evaluate(
 		r.constant *= k;
 		if (isFloat) {
 			bool mirrored = !divide || static_cast<float>(k) == k;
-			r.inexactOps += r.scaled || !mirrored;
+			r.extraRoundings += r.scaled || !mirrored;
 			r.scaled = true;
 		}
 		return r;
@@ -3780,10 +3781,10 @@ std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op) {
 	for (auto [i, c] : llvm::enumerate(total->coeffs))
 		if (c != 0)
 			used.push_back(i);
-	bool integral = !total->inexactOps && isInteger(total->constant) &&
+	bool integral = !total->extraRoundings && isInteger(total->constant) &&
 		llvm::all_of(total->coeffs, isInteger);
 	double single = total->coeffs[used.front()];
-	if (used.size() == 1 && !plan.widen && !total->inexactOps &&
+	if (used.size() == 1 && !plan.widen && !total->extraRoundings &&
 		total->constant == 0 && (integral || total->rounded)) {
 		// Saturating the scaled load and then the store clamps to the same i8.
 		plan.loads.push_back({used.front(), static_cast<float>(single)});
@@ -3858,6 +3859,7 @@ struct Int8SumEmitter {
 	int64_t dim, addrLen, accRows;
 
 	struct Buffer {
+		Value memref;
 		Value address;
 		SmallVector<int64_t> strides;
 		int64_t rowStride = 0;
@@ -3884,6 +3886,7 @@ struct Int8SumEmitter {
 	uint64_t local(uint64_t rows, uint64_t cols, uint32_t address) {
 		return rows << (addrLen + 16) | cols << addrLen | address;
 	}
+	// `buffers` holds one entry per load, then the output.
 	void configure(OpBuilder &b, ArrayRef<Buffer> buffers);
 	void emitPanel(
 		OpBuilder &b, ArrayRef<Buffer> buffers, int64_t rows, int64_t cols);
@@ -4005,7 +4008,7 @@ LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
 		}
 		if (shape.back() != 1 && buffer.strides.back() != 1)
 			return failure();
-		buffer.address = memref;
+		buffer.memref = memref;
 		buffers.push_back(buffer);
 		return success();
 	};
@@ -4019,9 +4022,9 @@ LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
 		return failure();
 
 	for (auto [i, buffer] : llvm::enumerate(buffers)) {
-		if (!buffer.address) {
+		if (!buffer.memref) {
 			auto type = MemRefType::get({blocks() * dim}, b.getI8Type());
-			buffer.address = b.create<memref::AllocaOp>(loc, type);
+			buffer.memref = b.create<memref::AllocaOp>(loc, type);
 			Value fill = b.create<arith::ConstantOp>(
 				loc, b.getI8IntegerAttr(static_cast<int8_t>(plan.constant)));
 			auto index = [&](int64_t v) {
@@ -4031,11 +4034,11 @@ LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
 				loc, index(0), index(type.getDimSize(0)), index(1));
 			OpBuilder inner = OpBuilder::atBlockTerminator(loop.getBody());
 			inner.create<memref::StoreOp>(
-				loc, fill, buffer.address, loop.getInductionVar());
+				loc, fill, buffer.memref, loop.getInductionVar());
 		}
 		// The DMA does not mask bit 63, which the pointer lowering can set.
 		buffer.address = b.create<arith::AndIOp>(loc,
-			getElementAddress(buffer.address, loc, b),
+			getElementAddress(buffer.memref, loc, b),
 			constant(b, 0x7FFFFFFFFFFFFFFFULL));
 	}
 
