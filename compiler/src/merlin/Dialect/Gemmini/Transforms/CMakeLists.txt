@@ -33,10 +33,14 @@ iree_cc_library(
   Transforms
   HDRS
   "ConvLoop.h"
+  "Int8Table.h"
   "Passes.h"
   "Transforms.h"
+  "ZeroPoint.h"
   SRCS
   "ConvLoop.cpp"
+  "Int8Table.cpp"
+  "ZeroPoint.cpp"
   "Passes.cpp"
   "ConvertToGemmini.cpp"
   "Preprocess.cpp"
