@@ -155,6 +155,10 @@ bool roundsResidualOperands();
 // op into the dispatch of a linalg producer, which already has a pipeline.
 bool isStandaloneInt8Sum(linalg::GenericOp op);
 
+// True when one dispatch should loop over the batches of a batch matmul with
+// this result. Larger products get one dispatch each, whose cost they hide.
+bool fitsBatchLoop(ShapedType product);
+
 // A max over size x size windows of an HxWxC i8 image, written as HxWxC.
 struct Int8MaxPool {
 	int64_t size, stride;

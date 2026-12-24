@@ -65,6 +65,10 @@ def GemminiSelectWorkgroupTilePass :
     to be split when a software epilogue would need a stack temporary for the
     accumulator tile. This pass runs first in the dispatch pipeline, after fusion.
   }];
+  let dependentDialects = [
+    "mlir::affine::AffineDialect", "mlir::scf::SCFDialect",
+    "mlir::tensor::TensorDialect"
+  ];
   let options = [
     Option<"maxTile", "max-tile", "int64_t", /*default=*/"64",
            "M and N bound for workgroups that need a stack temporary.">

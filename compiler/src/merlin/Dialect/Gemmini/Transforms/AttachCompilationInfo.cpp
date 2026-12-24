@@ -39,16 +39,22 @@
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenInterfaces.h"
 #include "iree/compiler/Dialect/TensorExt/IR/TensorExtOps.h"
 #include "iree/compiler/Dialect/TensorExt/IR/TensorExtTypes.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/IR/LinalgInterfaces.h"
+#include "mlir/Dialect/Linalg/Transforms/Transforms.h"
+#include "mlir/Dialect/SCF/Transforms/TileUsingInterface.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Tensor/Transforms/Transforms.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Transforms/WalkPatternRewriteDriver.h"
 #include "llvm/Support/raw_ostream.h"
 #include <numeric>
 
@@ -247,6 +253,10 @@ namespace {
 // the reduction dimension remains whole.
 static constexpr int64_t kNoWorkgroupTiles = 0;
 
+// M and N bound for accumulator tiles that need a stack temporary. Matches the
+// max-tile option of gemmini-select-workgroup-tile.
+static constexpr int64_t kMaxStackTile = 64;
+
 static IREE::Codegen::CompilationInfoAttr buildCompilationInfo(
 	MLIRContext *ctx, StringRef pipelineString, int64_t dim,
     int64_t nTile = 0) {
@@ -349,6 +359,18 @@ struct GemminiAttachCompilationInfoPass final
                       signalPassFailure();
                     }
 				}
+				return;
+			}
+			if (auto batched = dyn_cast<linalg::BatchMatmulOp>(op)) {
+				if (!batched.hasUserDefinedMaps() &&
+					hasGemminiMatmulElementTypes(batched.getDpsInputs()[0],
+						batched.getDpsInputs()[1], batched.getDpsInits()[0],
+						/*enableFP8Matmul=*/false) &&
+					fitsBatchLoop(
+						cast<ShapedType>(batched.getDpsInits()[0].getType())))
+					setCompilationInfo(op,
+						buildCompilationInfo(
+							&getContext(), pipelineString, kNoWorkgroupTiles));
 				return;
 			}
 			if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
@@ -533,6 +555,72 @@ static int64_t largestDivisorUpTo(int64_t value, int64_t bound) {
 	return 1;
 }
 
+// Runs every batch in one dispatch. Leaving the loop to workgroup distribution
+// would call the function once per batch and fence each call.
+static LogicalResult loopOverBatches(linalg::BatchMatmulOp op) {
+	op->removeAttr("lowering_config");
+	auto keepsBatchFirst = [](AffineMap map) {
+		return map.isPermutation() && map.getDimPosition(0) == 0;
+	};
+	Operation *root = op;
+	while (root->hasOneUse()) {
+		OpOperand &use = *root->getResult(0).use_begin();
+		auto next = dyn_cast<linalg::GenericOp>(use.getOwner());
+		if (!next || next.getNumDpsInits() != 1 ||
+			next.getNumLoops() != next.getNumParallelLoops() ||
+			!keepsBatchFirst(next.getMatchingIndexingMap(&use)) ||
+			!keepsBatchFirst(next.getIndexingMapsArray().back()))
+			break;
+		root = next;
+	}
+
+	MLIRContext *ctx = op.getContext();
+	auto func = op->getParentOfType<FunctionOpInterface>();
+	IRRewriter rewriter(ctx);
+	rewriter.setInsertionPoint(root);
+	scf::SCFTilingOptions tiling;
+	tiling.setTileSizes({rewriter.getIndexAttr(1)});
+	scf::SCFTileAndFuseOptions options;
+	options.setTilingOptions(tiling);
+	FailureOr<scf::SCFTileAndFuseResult> tiled =
+		scf::tileConsumerAndFuseProducersUsingSCF(
+			rewriter, cast<TilingInterface>(root), options);
+	if (failed(tiled))
+		return failure();
+	for (OpResult result : root->getResults())
+		rewriter.replaceAllUsesWith(result, tiled->replacements[result]);
+
+	func.walk([&](linalg::BatchMatmulOp unit) {
+		rewriter.setInsertionPoint(unit);
+		Location loc = unit.getLoc();
+		SmallVector<Value> flat;
+		for (Value operand : unit->getOperands()) {
+			auto type = cast<RankedTensorType>(operand.getType());
+			flat.push_back(tensor::createCanonicalRankReducingExtractSliceOp(
+				rewriter, loc, operand,
+				RankedTensorType::get(
+					type.getShape().drop_front(), type.getElementType())));
+		}
+		auto product = rewriter.create<linalg::MatmulOp>(
+			loc, flat[2].getType(), ValueRange{flat[0], flat[1]}, flat[2]);
+		rewriter.replaceOp(unit,
+			tensor::createCanonicalRankReducingInsertSliceOp(rewriter, loc,
+				product->getResult(0), unit.getDpsInits()[0]));
+	});
+	linalg::ControlDropUnitDims control;
+	control.rankReductionStrategy = linalg::ControlDropUnitDims::
+		RankReductionStrategy::ExtractInsertSlice;
+	RewritePatternSet unitDims(ctx);
+	linalg::populateFoldUnitExtentDimsPatterns(unitDims, control);
+	walkAndApplyPatterns(func, std::move(unitDims));
+	RewritePatternSet patterns(ctx);
+	linalg::populateFoldUnitExtentDimsCanonicalizationPatterns(
+		patterns, control);
+	linalg::populateSwapExtractSliceWithFillPatterns(patterns);
+	tensor::populateMergeConsecutiveInsertExtractSlicePatterns(patterns);
+	return applyPatternsGreedily(func, std::move(patterns));
+}
+
 #define GEN_PASS_DEF_GEMMINISELECTWORKGROUPTILEPASS
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h.inc"
 
@@ -541,6 +629,16 @@ struct GemminiSelectWorkgroupTilePass final
 	using Base::Base;
 
 	void runOnOperation() override {
+		SmallVector<linalg::BatchMatmulOp> batched;
+		getOperation()->walk([&](linalg::BatchMatmulOp op) {
+			if (op.hasPureTensorSemantics() && getLoweringConfig(op))
+				batched.push_back(op);
+		});
+		if (batched.size() == 1) {
+			if (failed(loopOverBatches(batched.front())))
+				signalPassFailure();
+			return;
+		}
 		SmallVector<linalg::MatmulOp> matmuls;
 		getOperation()->walk([&](linalg::MatmulOp op) {
 			if (op.hasPureTensorSemantics() && getLoweringConfig(op))
@@ -568,6 +666,12 @@ struct GemminiSelectWorkgroupTilePass final
 };
 
 } // namespace
+
+bool fitsBatchLoop(ShapedType product) {
+	return product.getRank() == 3 && product.hasStaticShape() &&
+		product.getDimSize(0) > 1 && product.getDimSize(1) <= kMaxStackTile &&
+		product.getDimSize(2) <= kMaxStackTile;
+}
 
 std::unique_ptr<Pass> createGemminiSelectWorkgroupTilePass() {
 	return std::make_unique<GemminiSelectWorkgroupTilePass>();

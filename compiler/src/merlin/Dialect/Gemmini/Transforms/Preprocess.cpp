@@ -47,6 +47,7 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "llvm/ADT/SmallBitVector.h"
 
 using namespace mlir;
 
@@ -1734,6 +1735,8 @@ struct SplitBatchMatmulPattern final
 			if (!type.hasStaticShape() || !type.getElementType().isInteger(width))
 				return failure();
 		}
+		if (fitsBatchLoop(cast<ShapedType>(operands[2].getType())))
+			return failure();
 
 		Location loc = batched.getLoc();
 		Attribute zero = rewriter.getIndexAttr(0), one = rewriter.getIndexAttr(1);
@@ -1766,6 +1769,84 @@ struct SplitBatchMatmulPattern final
 		}
 		rewriter.replaceOp(batched, result);
 		return success();
+	}
+};
+
+// Some frontends unroll a batch matmul into one matmul per batch. IREE would
+// then dispatch each of them separately.
+struct MergeUnrolledBatchMatmulPattern final
+	: OpRewritePattern<tensor::InsertSliceOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		tensor::InsertSliceOp last, PatternRewriter &rewriter) const override {
+		RankedTensorType outType = last.getDestType();
+		if (!fitsBatchLoop(outType) || !outType.getElementType().isInteger(32))
+			return failure();
+		int64_t batches = outType.getDimSize(0);
+		llvm::SmallBitVector seen(batches);
+		Value lhs, rhs, start;
+		Value dest = last.getResult();
+		for (int64_t i = 0; i < batches; ++i) {
+			auto insert = dest.getDefiningOp<tensor::InsertSliceOp>();
+			if (!insert || (insert != last && !insert->hasOneUse()))
+				return failure();
+			std::optional<int64_t> batch = getBatch(insert, outType);
+			auto product = insert.getSource().getDefiningOp<linalg::MatmulOp>();
+			if (!batch || seen.test(*batch) || !product || !product->hasOneUse() ||
+				product.hasUserDefinedMaps())
+				return failure();
+			seen.set(*batch);
+			auto fill =
+				product.getDpsInits()[0].getDefiningOp<linalg::FillOp>();
+			if (!fill || !takeSame(start, fill.getInputs()[0]) ||
+				!takeBatch(lhs, product.getDpsInputs()[0], *batch, batches) ||
+				!takeBatch(rhs, product.getDpsInputs()[1], *batch, batches))
+				return failure();
+			dest = insert.getDest();
+		}
+
+		Location loc = last.getLoc();
+		Value empty = rewriter.create<tensor::EmptyOp>(
+			loc, outType.getShape(), outType.getElementType());
+		Value init =
+			rewriter.create<linalg::FillOp>(loc, start, empty).getResult(0);
+		rewriter.replaceOpWithNewOp<linalg::BatchMatmulOp>(
+			last, outType, ValueRange{lhs, rhs}, init);
+		return success();
+	}
+
+  private:
+	static bool takeSame(Value &known, Value value) {
+		if (!known)
+			known = value;
+		return known == value;
+	}
+
+	template <typename SliceOp>
+	static std::optional<int64_t> getBatch(
+		SliceOp slice, RankedTensorType whole) {
+		SmallVector<int64_t> sizes(whole.getShape());
+		sizes[0] = 1;
+		if (!slice.hasUnitStride() || slice.getStaticSizes() != ArrayRef(sizes))
+			return std::nullopt;
+		ArrayRef<int64_t> offsets = slice.getStaticOffsets();
+		if (ShapedType::isDynamic(offsets[0]) || offsets[1] != 0 ||
+			offsets[2] != 0)
+			return std::nullopt;
+		return offsets[0];
+	}
+
+	static bool takeBatch(
+		Value &known, Value operand, int64_t batch, int64_t batches) {
+		auto slice = operand.getDefiningOp<tensor::ExtractSliceOp>();
+		if (!slice || !slice.getSourceType().getElementType().isInteger(8) ||
+			slice.getSourceType().getRank() != 3 ||
+			!slice.getSourceType().hasStaticShape() ||
+			slice.getSourceType().getDimSize(0) != batches ||
+			getBatch(slice, slice.getSourceType()) != batch)
+			return false;
+		return takeSame(known, slice.getSource());
 	}
 };
 
@@ -2320,7 +2401,8 @@ struct GemminiPreprocessPass final
 		patterns.add<FoldInexactTruncFConstant,
 			FlattenPointwiseConvToMatmulPattern,
 			GatherConvWindowsToMatmulPattern, NameBatchMatmulPattern,
-			SplitBatchMatmulPattern, SumToMatmulPattern, FlattenInt8SumPattern,
+			MergeUnrolledBatchMatmulPattern, SplitBatchMatmulPattern,
+			SumToMatmulPattern, FlattenInt8SumPattern,
 			TransposeFloatWeightsPattern, GatherInt8AsWordsPattern, PadInt8AsWordsPattern,
 			ConvertDequantMaxPoolQuantPattern, StorePoolChannelsLastPattern,
 			FoldF32BiasQDQIntoI32MatmulPattern, SinkExpandPastI32QDQPattern,

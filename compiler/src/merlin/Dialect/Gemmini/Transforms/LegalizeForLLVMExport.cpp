@@ -1451,8 +1451,11 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 		// Only kicks in when the outer-tile count along one operand axis
 		// is <= 2; alternation between spad-id 1 and 2 then keeps the
 		// reused operand resident and skips redundant MVINs.
-		const bool aReuse = (I0 * K0 <= 2);
-		const bool bReuse = (J0 * K0 <= 2);
+		// A lone tile has nothing to reuse. Naming a half would then only stop
+		// back-to-back matmuls from overlapping.
+		const bool isLoneTile = I0 * J0 * K0 == 1;
+		const bool aReuse = !isLoneTile && (I0 * K0 <= 2);
+		const bool bReuse = !isLoneTile && (J0 * K0 <= 2);
 
 		for (size_t i0 = 0; i0 < I0; i0++) {
 			for (size_t j0 = 0; j0 < J0; j0++) {
@@ -2126,47 +2129,61 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 				tiledMatmulTotalSpadRows(tileI, tileJ, tileK + 1) <=
 				maxSpadRows;
 		};
-		while (true) {
-			// Remaining DIM-units that each axis could still grow toward its
-			// max.
-			const size_t remI = maxI > tileI ? maxI - tileI : 0;
-			const size_t remJ = maxJ > tileJ ? maxJ - tileJ : 0;
-			const size_t remK = maxK > tileK ? maxK - tileK : 0;
-			if (remI == 0 && remJ == 0 && remK == 0)
-				break;
-			// Pick the axis with the largest remaining count and try it
-			// first. Ties broken by the static priority I > J > K (matches the
-			// canonical gemmini-rocc-tests preference: amortize MVIN-B across
-			// the outer-M loop).
-			bool grew = false;
-			std::array<std::pair<size_t, int>, 3> order = {
-				{{remI, 0}, {remJ, 1}, {remK, 2}}};
-			std::sort(order.begin(), order.end(),
-				[](const std::pair<size_t, int> &a,
-					const std::pair<size_t, int> &b) {
-					return a.first > b.first;
-				});
-			for (auto &p : order) {
-				if (p.first == 0)
-					continue;
-				if (p.second == 0 && canGrowI()) {
-					tileI++;
-					grew = true;
+		auto growTile = [&](bool growColumns) {
+			while (true) {
+				// Remaining DIM-units that each axis could still grow toward its
+				// max.
+				const size_t remI = maxI > tileI ? maxI - tileI : 0;
+				const size_t remJ =
+					growColumns && maxJ > tileJ ? maxJ - tileJ : 0;
+				const size_t remK = maxK > tileK ? maxK - tileK : 0;
+				if (remI == 0 && remJ == 0 && remK == 0)
 					break;
+				// Pick the axis with the largest remaining count and try it
+				// first. Ties broken by the static priority I > J > K (matches the
+				// canonical gemmini-rocc-tests preference: amortize MVIN-B across
+				// the outer-M loop).
+				bool grew = false;
+				std::array<std::pair<size_t, int>, 3> order = {
+					{{remI, 0}, {remJ, 1}, {remK, 2}}};
+				std::sort(order.begin(), order.end(),
+					[](const std::pair<size_t, int> &a,
+						const std::pair<size_t, int> &b) {
+						return a.first > b.first;
+					});
+				for (auto &p : order) {
+					if (p.first == 0)
+						continue;
+					if (p.second == 0 && canGrowI()) {
+						tileI++;
+						grew = true;
+						break;
+					}
+					if (p.second == 1 && canGrowJ()) {
+						tileJ++;
+						grew = true;
+						break;
+					}
+					if (p.second == 2 && canGrowK()) {
+						tileK++;
+						grew = true;
+						break;
+					}
 				}
-				if (p.second == 1 && canGrowJ()) {
-					tileJ++;
-					grew = true;
+				if (!grew)
 					break;
-				}
-				if (p.second == 2 && canGrowK()) {
-					tileK++;
-					grew = true;
-					break;
-				}
 			}
-			if (!grew)
-				break;
+		};
+		growTile(/*growColumns=*/true);
+		// One Gemmini load request covers at most one 64-byte line, so a tile row
+		// that starts inside a line needs an extra request.
+		const size_t lineBlocks =
+			std::max<size_t>(1, 64 / (dim * sizeOfElemT));
+		const bool hasAlignedRows =
+			!bTranspose && strideB * sizeOfElemT % 64 == 0;
+		if (hasAlignedRows && tileJ < maxJ && tileJ > lineBlocks) {
+			tileJ -= tileJ % lineBlocks;
+			growTile(/*growColumns=*/false);
 		}
 		// 2026-05-24: tileI=1 hardcode REMOVED for experimentation.
 		// Original comment (kept for context): "spTiledMatmulOs at tileI>1
@@ -4386,6 +4403,62 @@ struct GemminiLegalizeForLLVMExportPass final
     registry.insert<mlir::iree_compiler::IREE::Codegen::IREECodegenDialect>();
   }
 
+	static bool isFence(Operation &op) {
+		auto assembly = dyn_cast<LLVM::InlineAsmOp>(op);
+		return assembly && assembly.getAsmString() == "fence";
+	}
+
+	// An alloca inside a loop takes new stack on every iteration.
+	static void hoistAllocas(FunctionOpInterface func) {
+		Block &entry = func.getFunctionBody().front();
+		SmallVector<memref::AllocaOp> allocas;
+		func.walk([&](memref::AllocaOp op) {
+			if (op->getBlock() != &entry && op->getNumOperands() == 0)
+				allocas.push_back(op);
+		});
+		for (memref::AllocaOp op : allocas)
+			op->moveBefore(&entry, entry.begin());
+	}
+
+	// Gemmini holds back configuration commands while a LOOP_WS runs, and a
+	// fence waits for it to finish. Matmuls that share one configuration can
+	// overlap when both are issued once, around the loop.
+	static void hoistSynchronization(scf::ForOp loop) {
+		SmallVector<Operation *> before, after;
+		bool started = false;
+		for (Operation &op : loop.getBody()->without_terminator()) {
+			if (isa<LoopWsConfigBoundsIntrOp, LoopWsConfigAddrsABIntrOp,
+					LoopWsConfigAddrsDCIntrOp, LoopWsConfigStridesABIntrOp,
+					LoopWsConfigStridesDCIntrOp, LoopWsIntrOp>(op)) {
+				if (!after.empty())
+					return;
+				started = true;
+			} else if (isa<ConfigIntrOp, FlushIntrOp>(op) || isFence(op)) {
+				if ((started && isa<ConfigIntrOp>(op)) ||
+					!llvm::all_of(op.getOperands(), [](Value v) {
+						return matchPattern(v, m_Constant());
+					}))
+					return;
+				(started ? after : before).push_back(&op);
+			} else if (!isPure(&op)) {
+				return;
+			}
+		}
+		if (!started)
+			return;
+		OpBuilder builder(loop);
+		auto move = [&](Operation *op) {
+			for (OpOperand &operand : op->getOpOperands())
+				operand.set(
+					builder.clone(*operand.get().getDefiningOp())->getResult(0));
+			op->remove();
+			builder.insert(op);
+		};
+		llvm::for_each(before, move);
+		builder.setInsertionPointAfter(loop);
+		llvm::for_each(after, move);
+	}
+
 	void runOnOperation() override {
 		// See LowerTileToISA: this pass also runs from a textual executable
 		// pipeline, potentially in a fresh worker MLIRContext.
@@ -4433,8 +4506,10 @@ struct GemminiLegalizeForLLVMExportPass final
 
 		if (failed(applyPartialConversion(
 				func.getOperation(), target, std::move(patterns)))) {
-			signalPassFailure();
+			return signalPassFailure();
 		}
+		hoistAllocas(func);
+		func.walk(hoistSynchronization);
 	}
 };
 

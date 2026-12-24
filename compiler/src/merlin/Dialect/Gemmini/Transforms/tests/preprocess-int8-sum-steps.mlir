@@ -55,7 +55,7 @@ func.func @add(%a: tensor<16x16xi8>, %b: tensor<16x16xi8>) -> tensor<16x16xi8> {
 
 // CHECK-LABEL: func.func @bmm
 //   CHECK-NOT:   linalg.generic
-// CHECK-COUNT-2: linalg.matmul ins({{.*}} : tensor<16x32xi8>, tensor<32x16xi8>)
+//       CHECK:   linalg.batch_matmul ins({{.*}} : tensor<2x16x32xi8>, tensor<2x32x16xi8>)
 func.func @bmm(%x: tensor<2x16x32xi8>, %y: tensor<2x32x16xi8>, %init: tensor<2x16x16xi32>) -> tensor<2x16x16xi32> {
   %r = linalg.generic {indexing_maps = [#a, #b, #o], iterator_types = ["parallel", "parallel", "parallel", "reduction"]} ins(%x, %y : tensor<2x16x32xi8>, tensor<2x32x16xi8>) outs(%init : tensor<2x16x16xi32>) {
   ^bb0(%i: i8, %j: i8, %s: i32):
