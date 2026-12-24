@@ -10,7 +10,7 @@ On AWS F2 at October's bitstream, the only like-for-like comparison:
 |---|---|---|---|
 | ResNet-50 INT8 | 2,088,696,169 | 323,289,748 | 6.5x |
 | TinyLlama-1.1B INT8, 16 tokens | 13,360,733,021 | 4,051,950,918 | 3.3x |
-| SmolVLA INT8, 1 denoise step | 1,228,473,542,136 | 316,374,682,817 | 3.9x |
+| SmolVLA INT8, 1 denoise step | 1,228,473,542,136 | 255,979,097,711 | 4.8x |
 
 - [F2.md](F2.md) has the 16 canonical kernels, output checks and the effect of each change.
 - [KERNELS.md](KERNELS.md) has 40 kernels on the local U250, measured before the latest speedups.
