@@ -28,23 +28,33 @@ bool isPacked(MemRefType type);
 /// when the rows themselves are not contiguous.
 FailureOr<int64_t> getOutputRowPitchInPixels(MemRefType type);
 
-/// The scalar ops of a symmetric i32 -> i8 requantization:
-///   i8(min(max(round(f32(x) * scaleIn / scaleOut) + 0, -128), 127)).
+/// The scalar ops of an i32 -> i8 requantization:
+///   i8(min(max(round(f32(x) * scaleIn / scaleOut) + zeroPoint, low), high)).
 /// scaleOut is 1 when there is no division.
 struct Int8Requant {
 	SmallVector<Operation *, 8> ops;
-	double scaleIn, scaleOut;
+	arith::MulFOp mul;
+	arith::DivFOp div; // null when there is no division
+	arith::AddFOp add;
+	arith::MaximumFOp max;
+	arith::MinimumFOp min;
+	double scaleIn, scaleOut, zeroPoint, low, high;
+	float storeScale = 0; // only set by matchInt8Requant
 	Value getResult() const { return ops.back()->getResult(0); }
 };
 
 /// Matches the requantization of `value`. Every step must be the only use of the
 /// one before. A step may sit in the next elementwise linalg.generic when that
 /// generic is the only consumer of the previous one.
+std::optional<Int8Requant> matchAnyInt8Requant(Value value);
+
+/// Matches only what one Gemmini store computes exactly, and sets `storeScale`.
+/// It has no zero point and clips to the whole i8 range.
 std::optional<Int8Requant> matchInt8Requant(Value value);
 
 /// The store that ends a Gemmini convolution loop.
 struct ConvStore {
-	double scaleIn, scaleOut;
+	float scale;
 	bool relu;
 	Value stored;
 };

@@ -46,6 +46,7 @@
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiDialect.h"
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiOps.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/Int8Table.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Transforms.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
@@ -3695,7 +3696,7 @@ static std::optional<LinearValue> getOrEvaluate(
 	return constant ? evaluate(*constant, {}, numOperands) : std::nullopt;
 }
 
-std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op) {
+static std::optional<Int8Sum> matchLinearInt8Sum(linalg::GenericOp op) {
 	if (op.getNumDpsInits() != 1 || op.hasDynamicShape() ||
 		op.getNumLoops() == 0 || op.getNumLoops() != op.getNumParallelLoops())
 		return std::nullopt;
@@ -3819,6 +3820,50 @@ std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op) {
 		llvm::any_of(plan.loads, [](auto &load) { return load.repeat > 4; }))
 		return std::nullopt;
 	return plan;
+}
+
+static std::optional<Int8Sum> matchScaledCopy(linalg::GenericOp op) {
+	if (op.getNumDpsInputs() != 1 || op.getNumDpsInits() != 1 ||
+		op.hasDynamicShape() || op.getNumLoops() == 0 ||
+		op.getNumLoops() != op.getNumParallelLoops() ||
+		!llvm::all_of(op.getIndexingMapsArray(),
+			[](AffineMap map) { return map.isIdentity(); }))
+		return std::nullopt;
+	Block &body = *op.getBody();
+	std::optional<Int8Function> function = matchInt8Function(
+		body.getTerminator()->getOperand(0), /*throughProducers=*/false);
+	if (!function || function->inputs.size() != 1 ||
+		function->inputs.front() != body.getArgument(0))
+		return std::nullopt;
+	FailureOr<SmallVector<int8_t>> table = function->tabulate();
+	std::optional<ScaledCopy> copy =
+		succeeded(table) ? fitScaledCopy(*table) : std::nullopt;
+	if (!copy)
+		return std::nullopt;
+	Int8Sum plan;
+	plan.loads.push_back({0, copy->loadScale});
+	plan.storeScale = copy->storeScale;
+	plan.relu = copy->relu;
+	return plan;
+}
+
+/// Whether the one scale of `plan` rounds like the several steps of `op`.
+static bool isExactRescale(linalg::GenericOp op, const Int8Sum &plan) {
+	if (plan.loads.size() != 1 || plan.loads[0].scale == 1.0f || plan.widen)
+		return true;
+	std::optional<Int8Function> function =
+		matchInt8Function(op.getBody()->getTerminator()->getOperand(0),
+			/*throughProducers=*/false);
+	if (!function || function->inputs.size() != 1)
+		return false;
+	FailureOr<SmallVector<int8_t>> table = function->tabulate();
+	return succeeded(table) &&
+		computes({plan.loads[0].scale, plan.storeScale, plan.relu}, *table);
+}
+
+std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op) {
+	std::optional<Int8Sum> plan = matchLinearInt8Sum(op);
+	return plan && isExactRescale(op, *plan) ? plan : matchScaledCopy(op);
 }
 
 bool isStandaloneInt8Sum(linalg::GenericOp op) {

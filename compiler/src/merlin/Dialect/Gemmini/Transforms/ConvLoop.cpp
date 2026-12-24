@@ -1,5 +1,7 @@
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
 
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ExactStore.h"
+
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -107,7 +109,7 @@ template <typename OpTy> static Operation *getOnlyUser(Value scalar) {
 	return isa<OpTy>(user) && user->getOperand(0) == scalar ? user : nullptr;
 }
 
-std::optional<Int8Requant> matchInt8Requant(Value value) {
+std::optional<Int8Requant> matchAnyInt8Requant(Value value) {
 	Int8Requant requant;
 	auto step = [&]<typename OpTy>(std::optional<double> *constant = nullptr) {
 		Operation *op = getOnlyUser<OpTy>(value);
@@ -131,11 +133,31 @@ std::optional<Int8Requant> matchInt8Requant(Value value) {
 		!step.operator()<arith::MinimumFOp>(&high) ||
 		!step.operator()<arith::FPToSIOp>())
 		return std::nullopt;
-	if (*scaleOut == 0.0 || *zeroPoint != 0.0 || *low != -128.0 ||
-		*high != 127.0 || !value.getType().isInteger(8))
+	if (*scaleOut == 0.0 || !value.getType().isInteger(8))
 		return std::nullopt;
+	requant.mul = cast<arith::MulFOp>(requant.ops[1]);
+	requant.div = dyn_cast<arith::DivFOp>(requant.ops[2]);
+	requant.min = cast<arith::MinimumFOp>(requant.ops.end()[-2]);
+	requant.max = cast<arith::MaximumFOp>(requant.ops.end()[-3]);
+	requant.add = cast<arith::AddFOp>(requant.ops.end()[-4]);
 	requant.scaleIn = *scaleIn;
 	requant.scaleOut = *scaleOut;
+	requant.zeroPoint = *zeroPoint;
+	requant.low = *low;
+	requant.high = *high;
+	return requant;
+}
+
+std::optional<Int8Requant> matchInt8Requant(Value value) {
+	std::optional<Int8Requant> requant = matchAnyInt8Requant(value);
+	if (!requant || requant->zeroPoint != 0.0 || requant->low != -128.0 ||
+		requant->high != 127.0 || !requant->mul.getType().isF32())
+		return std::nullopt;
+	std::optional<float> scale =
+		fitStoreScale(requant->scaleIn, requant->scaleOut);
+	if (!scale)
+		return std::nullopt;
+	requant->storeScale = *scale;
 	return requant;
 }
 
@@ -221,7 +243,7 @@ std::optional<ConvStore> matchConvStore(Value biased) {
 			break;
 		stored = followIntoConsumer(next);
 	}
-	return ConvStore{requant->scaleIn, requant->scaleOut, relu, stored};
+	return ConvStore{requant->storeScale, relu, stored};
 }
 
 static bool isElementwise(Operation *op) {

@@ -105,3 +105,26 @@ func.func @rescaled_add(%a: memref<256xi8>, %b: memref<256xi8>, %o: memref<256xi
   }
   return
 }
+
+// -----
+
+#id = affine_map<(d0) -> (d0)>
+
+// One load and one store, each with its own scale.
+// CHECK-LABEL: func.func @relu_with_a_cap
+//   CHECK-NOT:   linalg.generic
+// CHECK-COUNT-2: gemmini.intr.config
+//   CHECK-NOT:   gemmini.intr.mvin2
+//       CHECK:   gemmini.intr.mvin %
+//       CHECK:   gemmini.intr.mvout %
+func.func @relu_with_a_cap(%a: memref<256xi8>, %o: memref<256xi8>) {
+  %zero = arith.constant 0 : i8
+  %cap = arith.constant 48 : i8
+  linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel"]} ins(%a : memref<256xi8>) outs(%o : memref<256xi8>) {
+  ^bb0(%x: i8, %z: i8):
+    %0 = arith.maxsi %x, %zero : i8
+    %1 = arith.minsi %0, %cap : i8
+    linalg.yield %1 : i8
+  }
+  return
+}

@@ -327,8 +327,10 @@ func.func @float_relu_between_quantizations(%x: tensor<10x10x4xi8>, %w: tensor<3
 //   CHECK-NOT:   linalg.matmul
 //       CHECK:   arith.select
 //       CHECK:   %[[STORE:.+]] = iree_tensor_ext.compute_barrier.start
-//       CHECK:   linalg.generic {{.*}} ins(%[[STORE]] : tensor<8x8x16xi8>)
-//       CHECK:     arith.minsi
+//       CHECK:   %[[FLAT:.+]] = tensor.collapse_shape %[[STORE]]
+//       CHECK:   linalg.generic {{.*}} ins(%[[FLAT]] : tensor<1024xi8>)
+//       CHECK:     math.roundeven
+//       CHECK:     math.roundeven
 //       CHECK:   return
 func.func @relu6(%x: tensor<10x10x4xi8>, %w: tensor<3x3x4x16xi8>, %bias: tensor<16xi32>, %init: tensor<8x8x16xi32>) -> tensor<8x8x16xi8> {
   %scale_in = arith.constant 0.25 : f32
@@ -389,8 +391,10 @@ func.func @relu6(%x: tensor<10x10x4xi8>, %w: tensor<3x3x4x16xi8>, %bias: tensor<
 //   CHECK-NOT:   linalg.matmul
 //       CHECK:   arith.select
 //       CHECK:   %[[STORE:.+]] = iree_tensor_ext.compute_barrier.start
-//       CHECK:   linalg.generic {{.*}} ins(%[[STORE]] : tensor<8x8x16xi8>)
-//       CHECK:     arith.minsi
+//       CHECK:   %[[FLAT:.+]] = tensor.collapse_shape %[[STORE]]
+//       CHECK:   linalg.generic {{.*}} ins(%[[FLAT]] : tensor<1024xi8>)
+//       CHECK:     math.roundeven
+//       CHECK:     math.roundeven
 //       CHECK:   return
 func.func @relu6_as_clip(%x: tensor<10x10x4xi8>, %w: tensor<3x3x4x16xi8>, %bias: tensor<16xi32>, %init: tensor<8x8x16xi32>) -> tensor<8x8x16xi8> {
   %scale_in = arith.constant 0.25 : f32
