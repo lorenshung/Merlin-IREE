@@ -3559,6 +3559,10 @@ static llvm::cl::opt<bool> clRoundResidualOperands(
 				   "the last place from rounding once."),
 	llvm::cl::init(false));
 
+bool roundsResidualOperands() {
+	return clRoundResidualOperands;
+}
+
 namespace {
 
 struct LinearValue {
@@ -3718,25 +3722,33 @@ static std::optional<Int8Sum> matchLinearInt8Sum(linalg::GenericOp op) {
 	if (!op.getIndexingMapsArray().back().isIdentity())
 		return std::nullopt;
 
-	DenseMap<Value, arith::CmpIOp> greater;
+	DenseMap<Value, arith::CmpIOp> compares;
 	for (Operation &inner : body.without_terminator()) {
 		SmallVector<LinearValue> in;
 		if (auto cmp = dyn_cast<arith::CmpIOp>(inner)) {
-			if (cmp.getPredicate() != arith::CmpIPredicate::sgt)
-				return std::nullopt;
-			greater[cmp.getResult()] = cmp;
+			compares[cmp.getResult()] = cmp;
 			continue;
 		}
 		std::optional<LinearValue> result;
 		if (auto select = dyn_cast<arith::SelectOp>(inner)) {
-			auto cmp = greater.lookup(select.getCondition());
-			if (!cmp || cmp.getLhs() != select.getTrueValue() ||
-				cmp.getRhs() != select.getFalseValue())
+			arith::CmpIOp cmp = compares.lookup(select.getCondition());
+			if (!cmp)
 				return std::nullopt;
-			auto a = getOrEvaluate(cmp.getLhs(), values, n);
-			auto b = getOrEvaluate(cmp.getRhs(), values, n);
+			using Predicate = arith::CmpIPredicate;
+			Predicate order = cmp.getPredicate();
+			bool isGreater = order == Predicate::sgt || order == Predicate::sge;
+			bool isLess = order == Predicate::slt || order == Predicate::sle;
+			Value lhs = cmp.getLhs(), rhs = cmp.getRhs();
+			bool picksLhs =
+				lhs == select.getTrueValue() && rhs == select.getFalseValue();
+			bool picksRhs =
+				rhs == select.getTrueValue() && lhs == select.getFalseValue();
+			if ((!isGreater && !isLess) || (!picksLhs && !picksRhs))
+				return std::nullopt;
+			auto a = getOrEvaluate(lhs, values, n);
+			auto b = getOrEvaluate(rhs, values, n);
 			if (a && b)
-				result = clampValue(*a, *b, /*isMax=*/true);
+				result = clampValue(*a, *b, /*isMax=*/isGreater == picksLhs);
 		} else {
 			for (Value operand : inner.getOperands()) {
 				auto v = getOrEvaluate(operand, values, n);
@@ -3878,6 +3890,59 @@ bool isStandaloneInt8Sum(linalg::GenericOp op) {
 		});
 }
 
+/// The op that fills the output of `op` just before it runs. Null if there is
+/// none.
+static linalg::FillOp getOutputFill(linalg::GenericOp op) {
+	Value init = op.getDpsInits()[0];
+	if (op.hasPureTensorSemantics())
+		return init.getDefiningOp<linalg::FillOp>();
+	Operation *previous = op->getPrevNode();
+	while (previous && isMemoryEffectFree(previous))
+		previous = previous->getPrevNode();
+	auto fill = dyn_cast_or_null<linalg::FillOp>(previous);
+	return fill && fill.getOutputs()[0] == init ? fill : nullptr;
+}
+
+std::optional<Int8MaxPool> matchInt8MaxPool(linalg::GenericOp op) {
+	using utils::IteratorType;
+	if (op.getNumDpsInputs() != 2 || op.getNumDpsInits() != 1 ||
+		op.hasDynamicShape() ||
+		op.getIteratorTypesArray() !=
+			SmallVector<IteratorType>{IteratorType::parallel,
+				IteratorType::parallel, IteratorType::parallel,
+				IteratorType::reduction, IteratorType::reduction})
+		return std::nullopt;
+	Block &body = *op.getBody();
+	Value in = body.getArgument(0), acc = body.getArgument(2);
+	auto max =
+		body.getTerminator()->getOperand(0).getDefiningOp<arith::MaxSIOp>();
+	if (!max || !in.getType().isInteger(8) || max.getLhs() == max.getRhs() ||
+		!llvm::is_contained({in, acc}, max.getLhs()) ||
+		!llvm::is_contained({in, acc}, max.getRhs()))
+		return std::nullopt;
+
+	linalg::FillOp fill = getOutputFill(op);
+	APInt start;
+	if (!fill || !matchPattern(fill.getInputs()[0], m_ConstantInt(&start)) ||
+		!start.isMinSignedValue())
+		return std::nullopt;
+
+	SmallVector<int64_t> loops = op.getStaticLoopRanges();
+	int64_t size = loops[3];
+	AffineExpr h, w, c, y, x;
+	bindDims(op.getContext(), h, w, c, y, x);
+	SmallVector<AffineMap> maps = op.getIndexingMapsArray();
+	if (loops[4] != size || size < 2 || size > 3 ||
+		maps[2] != AffineMap::get(5, 0, {h, w, c}, op.getContext()))
+		return std::nullopt;
+	for (int64_t stride : {1, 2, 3})
+		if (maps[0] ==
+			AffineMap::get(
+				5, 0, {h * stride + y, w * stride + x, c}, op.getContext()))
+			return Int8MaxPool{size, stride, fill};
+	return std::nullopt;
+}
+
 namespace {
 
 static void forEachChunk(OpBuilder &b, Location loc, int64_t total, int64_t step,
@@ -3898,10 +3963,46 @@ static void forEachChunk(OpBuilder &b, Location loc, int64_t total, int64_t step
 		body(b, index(whole), total - whole);
 }
 
-struct Int8SumEmitter {
+struct Emitter {
 	Location loc;
-	const Int8Sum &plan;
 	int64_t dim, addrLen, accRows;
+
+	static constexpr uint32_t kAccumulator = 1u << 31, kAdd = 1u << 30,
+							  kFull = 1u << 29;
+
+	Value constant(OpBuilder &b, uint64_t v) const {
+		return b.create<arith::ConstantOp>(
+			loc, b.getI64IntegerAttr(static_cast<int64_t>(v)));
+	}
+	Value advance(
+		OpBuilder &b, Value address, Value index, int64_t bytes) const {
+		if (bytes == 0)
+			return address;
+		Value i = b.create<arith::IndexCastOp>(loc, b.getI64Type(), index);
+		return b.create<arith::AddIOp>(
+			loc, address, b.create<arith::MulIOp>(loc, i, constant(b, bytes)));
+	}
+	uint64_t local(uint64_t rows, uint64_t cols, uint32_t address) const {
+		return rows << (addrLen + 16) | cols << addrLen | address;
+	}
+	/// The DMA does not mask bit 63, which the pointer lowering can set.
+	Value getDmaAddress(OpBuilder &b, Value memref) const {
+		return b.create<arith::AndIOp>(loc, getElementAddress(memref, loc, b),
+			constant(b, 0x7FFFFFFFFFFFFFFFULL));
+	}
+	void configureLoad(
+		OpBuilder &b, uint64_t id, float scale, int64_t rowStride) const {
+		b.create<ConfigIntrOp>(loc,
+			constant(b,
+				(uint64_t)scale_t_to_scale_t_bits(scale) << 32 |
+					(uint64_t)dim << 16 | 1 << 8 | id << 3 |
+					/*shrunk=*/1 << 2 | CONFIG_LD),
+			constant(b, rowStride));
+	}
+};
+
+struct Int8SumEmitter : Emitter {
+	const Int8Sum &plan;
 
 	struct Buffer {
 		Value memref;
@@ -3917,20 +4018,6 @@ struct Int8SumEmitter {
 	int64_t blocks() const {
 		return plan.widen ? 1 : std::max<int64_t>(1, std::min<int64_t>(4, MAX_BYTES / dim));
 	}
-	Value constant(OpBuilder &b, uint64_t v) {
-		return b.create<arith::ConstantOp>(
-			loc, b.getI64IntegerAttr(static_cast<int64_t>(v)));
-	}
-	Value advance(OpBuilder &b, Value address, Value index, int64_t bytes) {
-		if (bytes == 0)
-			return address;
-		Value i = b.create<arith::IndexCastOp>(loc, b.getI64Type(), index);
-		return b.create<arith::AddIOp>(
-			loc, address, b.create<arith::MulIOp>(loc, i, constant(b, bytes)));
-	}
-	uint64_t local(uint64_t rows, uint64_t cols, uint32_t address) {
-		return rows << (addrLen + 16) | cols << addrLen | address;
-	}
 	// `buffers` holds one entry per load, then the output.
 	void configure(OpBuilder &b, ArrayRef<Buffer> buffers);
 	void emitPanel(
@@ -3945,17 +4032,11 @@ void Int8SumEmitter::configure(OpBuilder &b, ArrayRef<Buffer> buffers) {
 			(uint64_t)acc_scale_t_to_acc_scale_t_bits(plan.storeScale) << 32 |
 				(uint32_t)(out.rowStride * out.bytes)));
 	for (auto [id, load] : llvm::enumerate(plan.loads))
-		b.create<ConfigIntrOp>(loc,
-			constant(b,
-				(uint64_t)scale_t_to_scale_t_bits(load.scale) << 32 |
-					(uint64_t)dim << 16 | 1 << 8 | id << 3 |
-					/*shrunk=*/1 << 2 | CONFIG_LD),
-			constant(b, buffers[id].rowStride));
+		configureLoad(b, id, load.scale, buffers[id].rowStride);
 }
 
 void Int8SumEmitter::emitPanel(
 	OpBuilder &b, ArrayRef<Buffer> buffers, int64_t rows, int64_t cols) {
-	constexpr uint32_t kAccumulator = 1u << 31, kAdd = 1u << 30, kFull = 1u << 29;
 	int64_t blockRows = blocks() * dim;
 	int64_t loadCount = 0;
 	for (const Int8Sum::Load &load : plan.loads)
@@ -4081,10 +4162,7 @@ LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
 			inner.create<memref::StoreOp>(
 				loc, fill, buffer.memref, loop.getInductionVar());
 		}
-		// The DMA does not mask bit 63, which the pointer lowering can set.
-		buffer.address = b.create<arith::AndIOp>(loc,
-			getElementAddress(buffer.memref, loc, b),
-			constant(b, 0x7FFFFFFFFFFFFFFFULL));
+		buffer.address = getDmaAddress(b, buffer.memref);
 	}
 
 	int64_t cols = shape.pop_back_val();
@@ -4136,7 +4214,106 @@ LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
 	return success();
 }
 
-static void lowerInt8Sums(
+struct Int8MaxPoolEmitter : Emitter {
+	const Int8MaxPool &pool;
+
+	LogicalResult emit(OpBuilder &b, linalg::GenericOp op);
+
+  private:
+	int64_t covered(int64_t outputs) const {
+		return (outputs - 1) * pool.stride + pool.size;
+	}
+	/// The most outputs in a row that read at most `inputs` inputs.
+	int64_t fitting(int64_t inputs) const {
+		return (inputs - pool.size) / pool.stride + 1;
+	}
+};
+
+LogicalResult Int8MaxPoolEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
+	Value image = op.getDpsInputs()[0], result = op.getDpsInits()[0];
+	SmallVector<int64_t> in, out;
+	int64_t offset;
+	if (failed(cast<MemRefType>(image.getType())
+				   .getStridesAndOffset(in, offset)) ||
+		failed(cast<MemRefType>(result.getType())
+				   .getStridesAndOffset(out, offset)) ||
+		llvm::any_of(in, ShapedType::isDynamic) ||
+		llvm::any_of(out, ShapedType::isDynamic) || in[2] != 1 || out[2] != 1 ||
+		out[0] % out[1] != 0)
+		return failure();
+	// The size fields of a pooled store are 8 bits wide.
+	constexpr int64_t kMaxField = 255;
+	int64_t outputPitch = out[0] / out[1];
+	// Gemmini makes a pooled store wait for loads to its own accumulator bank
+	// only, so a tile must not cross into the other of the two banks.
+	int64_t bankRows = accRows / 2;
+	if (outputPitch > kMaxField || bankRows < pool.size * pool.size)
+		return failure();
+	SmallVector<int64_t> loops = op.getStaticLoopRanges();
+	int64_t cols =
+		std::min(loops[1], fitting(std::min(kMaxField, bankRows / pool.size)));
+	int64_t rows = std::min(
+		loops[0], fitting(std::min(kMaxField, bankRows / covered(cols))));
+
+	insertFence(loc, b);
+	Value source = getDmaAddress(b, image), target = getDmaAddress(b, result);
+	configureLoad(b, 0, 1.0f, in[1]);
+	auto emitTile = [&](OpBuilder &b, Value from, Value to, int64_t height,
+						int64_t width, int64_t channels, uint32_t bank) {
+		int64_t inRows = covered(height), inCols = covered(width);
+		b.create<ConfigIntrOp>(loc,
+			constant(b,
+				(uint64_t)inCols << 56 | (uint64_t)inRows << 48 |
+					(uint64_t)width << 40 | (uint64_t)height << 32 |
+					(uint64_t)outputPitch << 24 | pool.size << 6 |
+					pool.stride << 4 | NO_ACTIVATION << 2 | CONFIG_ST),
+			constant(b,
+				(uint64_t)acc_scale_t_to_acc_scale_t_bits(1.0f) << 32 |
+					(uint32_t)out[1]));
+		for (int64_t y = 0; y < inRows; ++y)
+			for (int64_t x = 0; x < inCols; x += dim)
+				b.create<MvinIntrOp>(loc,
+					b.create<arith::AddIOp>(
+						loc, from, constant(b, y * in[0] + x * in[1])),
+					constant(b,
+						local(std::min(dim, inCols - x), channels,
+							bank + y * inCols + x)));
+		b.create<MvoutIntrOp>(loc, to, constant(b, local(0, channels, bank)));
+	};
+	forEachChunk(
+		b, loc, loops[2], dim, [&](OpBuilder &b, Value c, int64_t channels) {
+			Value from = advance(b, source, c, 1),
+				  to = advance(b, target, c, 1);
+			forEachChunk(b, loc, loops[1], cols,
+				[&](OpBuilder &b, Value x, int64_t width) {
+					Value fromColumn = advance(b, from, x, pool.stride * in[1]);
+					Value toColumn = advance(b, to, x, out[1]);
+					// One bank loads while the other stores.
+					forEachChunk(b, loc, loops[0], 2 * rows,
+						[&](OpBuilder &b, Value y, int64_t height) {
+							Value fromRow =
+								advance(b, fromColumn, y, pool.stride * in[0]);
+							Value toRow = advance(b, toColumn, y, out[0]);
+							emitTile(b, fromRow, toRow, std::min(rows, height),
+								width, channels, kAccumulator);
+							if (height <= rows)
+								return;
+							auto skip = [&](Value v, int64_t bytes) -> Value {
+								return b.create<arith::AddIOp>(
+									loc, v, constant(b, bytes));
+							};
+							emitTile(b,
+								skip(fromRow, rows * pool.stride * in[0]),
+								skip(toRow, rows * out[0]), height - rows,
+								width, channels, kAccumulator + bankRows);
+						});
+				});
+		});
+	insertFence(loc, b);
+	return success();
+}
+
+static void lowerInt8Generics(
 	FunctionOpInterface func, int64_t dim, int64_t addrLen, int64_t accRows) {
 	SmallVector<linalg::GenericOp> generics;
 	func.walk([&](linalg::GenericOp op) {
@@ -4144,11 +4321,17 @@ static void lowerInt8Sums(
 			generics.push_back(op);
 	});
 	for (linalg::GenericOp op : generics) {
-		std::optional<Int8Sum> plan = matchInt8Sum(op);
 		OpBuilder builder(op);
-		if (plan &&
-			succeeded(Int8SumEmitter{op.getLoc(), *plan, dim, addrLen, accRows}
-						  .emit(builder, op)))
+		Emitter base{op.getLoc(), dim, addrLen, accRows};
+		if (std::optional<Int8MaxPool> pool = matchInt8MaxPool(op)) {
+			if (succeeded(Int8MaxPoolEmitter{base, *pool}.emit(builder, op))) {
+				op.erase();
+				pool->init.erase();
+			}
+			continue;
+		}
+		std::optional<Int8Sum> plan = matchInt8Sum(op);
+		if (plan && succeeded(Int8SumEmitter{base, *plan}.emit(builder, op)))
 			op.erase();
 	}
 }
@@ -4240,7 +4423,7 @@ struct GemminiLegalizeForLLVMExportPass final
 			sizeOfAccT, this->mxFormat.getValue(), clampSingleBlockMvin,
 			useLoopWs, dispatchDebug);
 
-		lowerInt8Sums(func, this->dim.getValue(), this->addrLen.getValue(),
+		lowerInt8Generics(func, this->dim.getValue(), this->addrLen.getValue(),
 			this->accRows.getValue());
 
 		LLVMConversionTarget target(*ctx);

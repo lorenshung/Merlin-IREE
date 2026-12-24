@@ -149,9 +149,20 @@ struct Int8Sum {
 // unless --iree-gemmini-round-residual-operands allows a rescaled sum.
 std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op);
 
+bool roundsResidualOperands();
+
 // True when `op` should get its own Gemmini dispatch. IREE fuses an elementwise
 // op into the dispatch of a linalg producer, which already has a pipeline.
 bool isStandaloneInt8Sum(linalg::GenericOp op);
+
+// A max over size x size windows of an HxWxC i8 image, written as HxWxC.
+struct Int8MaxPool {
+	int64_t size, stride;
+	linalg::FillOp init; // Writes -128 to the output, which has no effect.
+};
+
+// Matches what one Gemmini store can pool.
+std::optional<Int8MaxPool> matchInt8MaxPool(linalg::GenericOp op);
 
 std::unique_ptr<InterfacePass<FunctionOpInterface>> createConvertToGemminiPass(
 	const GemminiTransformOptions &options = {});
