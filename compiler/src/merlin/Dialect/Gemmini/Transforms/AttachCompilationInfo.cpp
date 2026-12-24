@@ -29,6 +29,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
 #include "iree/compiler/Codegen/Dialect/CPU/IR/IREECPUDialect.h"
@@ -396,38 +397,15 @@ struct GemminiAttachCompilationInfoPass final
 	bool enableFP8Matmul = false;
 };
 
-static bool isF32Constant(Value value, double expected) {
-	FloatAttr attr;
-	return matchPattern(value, m_Constant(&attr)) &&
-		attr.getValueAsDouble() == expected;
-}
-
 static bool startsWithFoldableRequant(Value acc) {
-	if (!acc.hasOneUse())
+	std::optional<Int8Requant> requant = matchInt8Requant(acc);
+	if (!requant)
 		return false;
-	auto cast = dyn_cast<arith::SIToFPOp>(*acc.user_begin());
-	if (!cast)
-		return false;
-	SmallVector<Operation *> ops{cast};
-	while (ops.size() < 8) {
-		Operation *next = ops.back()->getNextNode();
-		if (!next || next->getNumOperands() == 0 ||
-			next->getOperand(0) != ops.back()->getResult(0) ||
-			!ops.back()->getResult(0).hasOneUse())
-			return false;
-		ops.push_back(next);
-	}
-	return isa<arith::MulFOp>(ops[1]) && isa<arith::DivFOp>(ops[2]) &&
-		matchPattern(ops[1]->getOperand(1), m_Constant()) &&
-		matchPattern(ops[2]->getOperand(1), m_Constant()) &&
-		isa<math::RoundEvenOp>(ops[3]) && isa<arith::AddFOp>(ops[4]) &&
-		isF32Constant(ops[4]->getOperand(1), 0.0) &&
-		isa<arith::MaximumFOp>(ops[5]) &&
-		isF32Constant(ops[5]->getOperand(1), -128.0) &&
-		isa<arith::MinimumFOp>(ops[6]) &&
-		isF32Constant(ops[6]->getOperand(1), 127.0) &&
-		isa<arith::FPToSIOp>(ops[7]) &&
-		ops[7]->getResult(0).getType().isInteger(8);
+	ArrayRef<Operation *> ops = requant->ops;
+	return llvm::all_of(llvm::zip(ops.drop_back(), ops.drop_front()),
+		[](auto pair) {
+			return std::get<0>(pair)->getNextNode() == std::get<1>(pair);
+		});
 }
 
 static bool isReadOnlyDispatchInput(Value value) {

@@ -32,9 +32,11 @@ iree_cc_library(
   NAME
   Transforms
   HDRS
+  "ConvLoop.h"
   "Passes.h"
   "Transforms.h"
   SRCS
+  "ConvLoop.cpp"
   "Passes.cpp"
   "ConvertToGemmini.cpp"
   "Preprocess.cpp"

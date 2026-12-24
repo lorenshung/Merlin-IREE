@@ -1,0 +1,67 @@
+#ifndef MERLIN_DIALECT_GEMMINI_TRANSFORMS_CONVLOOP_H_
+#define MERLIN_DIALECT_GEMMINI_TRANSFORMS_CONVLOOP_H_
+
+#include <optional>
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/IR/Operation.h"
+#include "mlir/IR/Value.h"
+
+namespace mlir::iree_compiler::Gemmini {
+
+// What Gemmini's convolution loop (loop_conv_ws) can run. Preprocessing asks
+// before it keeps a convolution whole, and lowering asks before it emits one.
+
+/// The stride of a 6-loop HWC convolution that the loop can run: a square kernel,
+/// one stride for both directions and no dilation.
+std::optional<int64_t> getConvLoopStride(linalg::GenericOp conv);
+
+/// Whether `map` reads one bias per output channel, the only kind the loop adds.
+bool isPerChannelBias(AffineMap map);
+
+/// Whether the elements of `type` are contiguous in memory.
+bool isPacked(MemRefType type);
+
+/// The distance between the rows of a 1xHxWxC or HxWxC output, in pixels. Fails
+/// when the rows themselves are not contiguous.
+FailureOr<int64_t> getOutputRowPitchInPixels(MemRefType type);
+
+/// The eight scalar ops of a symmetric i32 -> i8 requantization:
+///   i8(min(max(round(f32(x) * scaleIn / scaleOut) + 0, -128), 127)).
+struct Int8Requant {
+	SmallVector<Operation *, 8> ops;
+	double scaleIn, scaleOut;
+	Value getResult() const { return ops.back()->getResult(0); }
+};
+
+/// Matches the requantization of `value`. Every step must be the only use of the
+/// one before. A step may sit in the next elementwise linalg.generic when that
+/// generic is the only consumer of the previous one.
+std::optional<Int8Requant> matchInt8Requant(Value value);
+
+/// The store that ends a Gemmini convolution loop.
+struct ConvStore {
+	double scaleIn, scaleOut;
+	bool relu;
+	Value stored;
+};
+
+/// Matches a requantization of `biased`, optionally followed by a ReLU, with
+/// nothing after it that IREE would fuse into the same dispatch.
+std::optional<ConvStore> matchConvStore(Value biased);
+
+/// The scalar that `tensor` becomes in the elementwise linalg.generic that is its
+/// only consumer, looking through reshapes. Null if there is none.
+Value getElementwiseUse(Value tensor);
+
+/// Whether `quant` requantizes the i8 value `source` with no scale, which returns
+/// it unchanged.
+bool isIdentityRequant(arith::FPToSIOp quant, Value source);
+
+/// Returns x when `value` is x > 0 ? x : 0, and null otherwise.
+Value matchReluSource(Value value);
+
+} // namespace mlir::iree_compiler::Gemmini
+
+#endif // MERLIN_DIALECT_GEMMINI_TRANSFORMS_CONVLOOP_H_

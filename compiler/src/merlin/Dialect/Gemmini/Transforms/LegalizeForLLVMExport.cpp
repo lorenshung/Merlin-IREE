@@ -45,6 +45,7 @@
 
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiDialect.h"
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiOps.h"
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Transforms.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
@@ -2368,32 +2369,6 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 };
 
 class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
-	static FailureOr<int64_t> getOutputRowPitch(MemRefType type) {
-		SmallVector<int64_t> strides;
-		int64_t offset;
-		if (type.getRank() != 4 || type.getDimSize(0) != 1 ||
-			failed(type.getStridesAndOffset(strides, offset)) ||
-			strides[3] != 1 || strides[2] != type.getDimSize(3) ||
-			ShapedType::isDynamic(strides[1]) || strides[1] % strides[2] != 0)
-			return failure();
-		return strides[1] / strides[2];
-	}
-
-	static bool isPacked(MemRefType type) {
-		SmallVector<int64_t> strides;
-		int64_t offset;
-		if (!type.hasStaticShape() ||
-			failed(type.getStridesAndOffset(strides, offset)))
-			return false;
-		int64_t expected = 1;
-		for (int64_t i = type.getRank() - 1; i >= 0; --i) {
-			if (type.getDimSize(i) != 1 && strides[i] != expected)
-				return false;
-			expected *= type.getDimSize(i);
-		}
-		return true;
-	}
-
 	void gemminiLoopConvWs(int batchSize, int inDim, int inChannels,
 		int outChannels, int outDim, int poolOutDim, int stride, int padding,
 		int kernelDim, int kernelDilation, int poolSize, int poolStride,
@@ -2414,7 +2389,7 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 		// The hardware reads out_col_dim only to step the output address by row.
 		uint64_t outPitch = outDim;
 		if (noPool)
-			outPitch = *getOutputRowPitch(
+			outPitch = *getOutputRowPitchInPixels(
 				cast<MemRefType>(tileConvOp.getOutput().getType()));
 		uint64_t rs2 = (uint64_t)padding << 56 | (uint64_t)stride << 48 |
 			outPitch << 32 | (uint64_t)poolOutDim << 16 | (uint64_t)outDim;
@@ -3021,7 +2996,7 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 			inColDim + (inputDilation - 1) * (inColDim - 1);
 
 		int porowEnd = poolOutRowDim;
-		const int64_t outputRowPitch = *getOutputRowPitch(
+		const int64_t outputRowPitch = *getOutputRowPitchInPixels(
 			cast<MemRefType>(tileConvOp.getOutput().getType()));
 
 		for (int b = 0; b < batchSize; b += batches) {
@@ -3368,7 +3343,7 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 		Location loc = tileConvOp.getLoc();
 		IntegerType i64Type = rewriter.getI64Type();
 		auto outputType = cast<MemRefType>(output.getType());
-		auto outputPitch = getOutputRowPitch(outputType);
+		auto outputPitch = getOutputRowPitchInPixels(outputType);
 		if (failed(outputPitch) || !isPacked(inputType) || !isPacked(biasType) ||
 			!isPacked(cast<MemRefType>(weights.getType())))
 			return tileConvOp.emitOpError(

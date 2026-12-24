@@ -26,6 +26,7 @@
 //
 //===---------------------------------------------------------------------===//
 
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
 #include <numeric>
@@ -1372,32 +1373,33 @@ struct FlattenPointwiseConvToMatmulPattern final
 
 };
 
-static bool feedsBiasedInt8Store(linalg::GenericOp conv) {
-	Value value = conv.getResult(0);
-	bool hasBias = false;
-	while (value.hasOneUse()) {
-		Operation *user = *value.user_begin();
-		if (isa<tensor::CollapseShapeOp, tensor::ExpandShapeOp>(user)) {
-			value = user->getResult(0);
-			continue;
-		}
-		auto elementwise = dyn_cast<linalg::GenericOp>(user);
-		if (!elementwise || elementwise.getNumResults() != 1 ||
-			elementwise.getNumParallelLoops() != elementwise.getNumLoops())
-			return false;
-		if (!hasBias) {
-			Block &body = elementwise.getRegion().front();
-			auto add = dyn_cast<arith::AddIOp>(body.front());
-			if (!add || !isa<BlockArgument>(add.getLhs()) ||
-				!isa<BlockArgument>(add.getRhs()))
-				return false;
-			hasBias = true;
-		}
-		value = elementwise.getResult(0);
-		if (getElementTypeOrSelf(value).isInteger(8))
-			return true;
-	}
-	return false;
+// IREE fuses a broadcast into the addition that reads it.
+static bool readsPerChannelBias(OpOperand *bias) {
+	auto add = cast<linalg::GenericOp>(bias->getOwner());
+	AffineMap map = add.getMatchingIndexingMap(bias);
+	auto broadcast = bias->get().getDefiningOp<linalg::LinalgOp>();
+	if (map.isIdentity() && broadcast && broadcast.getNumDpsInputs() == 1)
+		map = broadcast.getMatchingIndexingMap(broadcast.getDpsInputOperand(0));
+	return isPerChannelBias(map);
+}
+
+static bool fitsConvLoop(linalg::GenericOp conv) {
+	// IREE fuses a slice into the convolution, which leaves gaps between rows.
+	if (!getConvLoopStride(conv) ||
+		conv.getDpsInputs()[0].getDefiningOp<tensor::ExtractSliceOp>())
+		return false;
+	Value acc = getElementwiseUse(conv.getResult(0));
+	if (!acc || !acc.hasOneUse())
+		return false;
+	auto add = dyn_cast<arith::AddIOp>(*acc.user_begin());
+	if (!add)
+		return false;
+	auto bias = dyn_cast<BlockArgument>(
+		add.getLhs() == acc ? add.getRhs() : add.getLhs());
+	auto generic = cast<linalg::GenericOp>(add->getParentOp());
+	return bias && bias.getArgNumber() < generic.getNumDpsInputs() &&
+		readsPerChannelBias(generic.getDpsInputOperand(bias.getArgNumber())) &&
+		matchConvStore(add);
 }
 
 // An fp32 convolution runs on Rocket and would jump a whole row of filters
@@ -1428,7 +1430,7 @@ struct GatherConvWindowsToMatmulPattern final
 		bool isInt8 = featType.getElementType().isInteger(8) &&
 			weightType.getElementType().isInteger(8) &&
 			outType.getElementType().isInteger(32) && isMulAccBody(conv) &&
-			!feedsBiasedInt8Store(conv);
+			!fitsConvLoop(conv);
 		bool isFloat = weightType.getElementType().isF32() &&
 			outType.getElementType().isF32() && isFloatMulAccBody(conv);
 		if (!isInt8 && !isFloat)

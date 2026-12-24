@@ -29,6 +29,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include <cmath>
 #include <functional>
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiOps.h"
@@ -55,41 +56,6 @@ namespace mlir::iree_compiler::Gemmini {
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h.inc"
 
 namespace {
-
-static bool isIdentityRequant(arith::FPToSIOp quant, Value source) {
-	auto isConstant = [](Value value, double expected) {
-		FloatAttr attr;
-		return matchPattern(value, m_Constant(&attr)) &&
-			attr.getValueAsDouble() == expected;
-	};
-	auto minF = quant.getIn().getDefiningOp<arith::MinimumFOp>();
-	if (!minF || !isConstant(minF.getRhs(), 127.0))
-		return false;
-	auto maxF = minF.getLhs().getDefiningOp<arith::MaximumFOp>();
-	if (!maxF || !isConstant(maxF.getRhs(), -128.0))
-		return false;
-	auto add = maxF.getLhs().getDefiningOp<arith::AddFOp>();
-	if (!add || !isConstant(add.getRhs(), 0.0))
-		return false;
-	auto round = add.getLhs().getDefiningOp<math::RoundEvenOp>();
-	if (!round)
-		return false;
-	auto cast = round.getOperand().getDefiningOp<arith::SIToFPOp>();
-	return cast && cast.getIn() == source && source.getType().isInteger(8) &&
-		quant.getType().isInteger(8);
-}
-
-static Value matchReluSource(Value value) {
-	auto select = value.getDefiningOp<arith::SelectOp>();
-	auto compare = select ? select.getCondition().getDefiningOp<arith::CmpIOp>()
-						  : nullptr;
-	if (!compare || compare.getPredicate() != arith::CmpIPredicate::sgt ||
-		compare.getLhs() != select.getTrueValue() ||
-		!matchPattern(compare.getRhs(), m_Zero()) ||
-		!matchPattern(select.getFalseValue(), m_Zero()))
-		return nullptr;
-	return select.getTrueValue();
-}
 
 struct FoldIdentityRequant final : OpRewritePattern<arith::FPToSIOp> {
 	using OpRewritePattern::OpRewritePattern;
@@ -2070,78 +2036,6 @@ struct LowerBufferizedLinalgConvToTileConv final
 		return yield.getOperand(0) == add.getResult();
 	}
 
-	// Match the indexing maps of a 6-loop HWC conv:
-	//   in:     (oh, ow, oc, fh, fw, ic) -> (oh*sH + fh, ow*sW + fw, ic)
-	//   filter: (oh, ow, oc, fh, fw, ic) -> (fh, fw, ic, oc)
-	//   out:    (oh, ow, oc, fh, fw, ic) -> (oh, ow, oc)
-	// Returns the stride (assumed sH == sW).
-	static std::optional<int64_t> matchConvMaps(linalg::GenericOp op) {
-		auto maps = op.getIndexingMapsArray();
-		if (maps.size() != 3)
-			return std::nullopt;
-		// Output map: (d0..d5) -> (d0, d1, d2). Identity on the 3 parallel
-		// dims, drops the 3 reduction dims.
-		AffineMap outMap = maps[2];
-		if (outMap.getNumResults() != 3)
-			return std::nullopt;
-		MLIRContext *ctx = op.getContext();
-		AffineExpr d0 = getAffineDimExpr(0, ctx);
-		AffineExpr d1 = getAffineDimExpr(1, ctx);
-		AffineExpr d2 = getAffineDimExpr(2, ctx);
-		AffineExpr d3 = getAffineDimExpr(3, ctx);
-		AffineExpr d4 = getAffineDimExpr(4, ctx);
-		AffineExpr d5 = getAffineDimExpr(5, ctx);
-		if (outMap.getResult(0) != d0 || outMap.getResult(1) != d1 ||
-			outMap.getResult(2) != d2)
-			return std::nullopt;
-		// Filter map: (fh, fw, ic, oc) = (d3, d4, d5, d2).
-		AffineMap filMap = maps[1];
-		if (filMap.getNumResults() != 4)
-			return std::nullopt;
-		if (filMap.getResult(0) != d3 || filMap.getResult(1) != d4 ||
-			filMap.getResult(2) != d5 || filMap.getResult(3) != d2)
-			return std::nullopt;
-		// Input map: (oh*S + fh, ow*S + fw, ic). Extract S from coefficient.
-		AffineMap inMap = maps[0];
-		if (inMap.getNumResults() != 3)
-			return std::nullopt;
-		if (inMap.getResult(2) != d5)
-			return std::nullopt;
-		auto extractStride = [&](AffineExpr e, AffineExpr base,
-								 AffineExpr offset) -> std::optional<int64_t> {
-			auto add = dyn_cast<AffineBinaryOpExpr>(e);
-			if (!add || add.getKind() != AffineExprKind::Add)
-				return std::nullopt;
-			AffineExpr lhs = add.getLHS();
-			AffineExpr rhs = add.getRHS();
-			if (rhs != offset && lhs != offset)
-				return std::nullopt;
-			AffineExpr scaled = (rhs == offset) ? lhs : rhs;
-			if (scaled == base)
-				return 1;
-			// scaled == S * base
-			auto mul = dyn_cast<AffineBinaryOpExpr>(scaled);
-			if (!mul || mul.getKind() != AffineExprKind::Mul)
-				return std::nullopt;
-			auto cst = dyn_cast<AffineConstantExpr>(mul.getLHS());
-			AffineExpr otherSide = mul.getRHS();
-			if (!cst) {
-				cst = dyn_cast<AffineConstantExpr>(mul.getRHS());
-				otherSide = mul.getLHS();
-			}
-			if (!cst)
-				return std::nullopt;
-			if (otherSide != base)
-				return std::nullopt;
-			return cst.getValue();
-		};
-		auto sH = extractStride(inMap.getResult(0), d0, d3);
-		auto sW = extractStride(inMap.getResult(1), d1, d4);
-		if (!sH || !sW || *sH != *sW)
-			return std::nullopt;
-		return *sH;
-	}
-
 	LogicalResult matchAndRewrite(
 		linalg::GenericOp op, PatternRewriter &rewriter) const override {
 		if (op.hasPureTensorSemantics())
@@ -2150,17 +2044,6 @@ struct LowerBufferizedLinalgConvToTileConv final
 			return failure();
 		if (op.getNumDpsInputs() != 2 || op.getNumDpsInits() != 1)
 			return failure();
-		auto iters = op.getIteratorTypesArray();
-		int nPar = 0, nRed = 0;
-		for (auto k : iters) {
-			if (k == utils::IteratorType::parallel)
-				++nPar;
-			else if (k == utils::IteratorType::reduction)
-				++nRed;
-		}
-		if (nPar != 3 || nRed != 3)
-			return failure();
-
 		auto inTy = dyn_cast<MemRefType>(op.getDpsInputs()[0].getType());
 		auto filTy = dyn_cast<MemRefType>(op.getDpsInputs()[1].getType());
 		auto outTy = dyn_cast<MemRefType>(op.getDpsInits()[0].getType());
@@ -2174,7 +2057,7 @@ struct LowerBufferizedLinalgConvToTileConv final
 			return failure();
 		if (!matchConvBody(op))
 			return failure();
-		auto strideOpt = matchConvMaps(op);
+		std::optional<int64_t> strideOpt = getConvLoopStride(op);
 		if (!strideOpt)
 			return failure();
 		int64_t stride = *strideOpt;
@@ -2225,102 +2108,39 @@ struct LowerBufferizedLinalgConvToTileConv final
 			dyn_cast<MemRefType>(tail.getDpsInputs()[biasIdx].getType());
 		if (!biasTy || !biasTy.getElementType().isSignlessInteger(32))
 			return failure();
-		// Bias must be either rank-1 (Fxi32) with broadcast indexing, OR
-		// rank-3 (HxWxF) with identity indexing (we'll prefer rank-1).
 		auto tailMaps = tail.getIndexingMapsArray();
 		if (tailMaps.size() != 3)
 			return failure();
-		if (!tailMaps[convIdx].isIdentity())
+		if (!tailMaps[convIdx].isIdentity() || !isPerChannelBias(tailMaps[biasIdx]))
 			return failure();
-		// Verify tail body matches one of two shapes:
-		//  (A) 9 ops, no ReLU: addi(conv, bias) → sitofp → mulf scale_in →
-		//      divf scale_out → roundeven → addf 0 → max -128 → min 127 →
-		//      fptosi.
-		//  (B) 17 ops, with ReLU: case (A) + cmpi sgt 0 → select → sitofp →
-		//      roundeven → addf 0 → max -128 → min 127 → fptosi.
 		Block &tbody = tail.getRegion().front();
-		SmallVector<Operation *> tops;
-		for (Operation &nested : tbody.without_terminator())
-			tops.push_back(&nested);
-		auto tyield = dyn_cast<linalg::YieldOp>(tbody.getTerminator());
-		if (!tyield)
-			return failure();
-		if (tops.size() != 9 && tops.size() != 11 && tops.size() != 17)
-			return failure();
-		bool tailRelu = tops.size() != 9;
-		auto addi = dyn_cast<arith::AddIOp>(tops[0]);
-		auto sf2 = dyn_cast<arith::SIToFPOp>(tops[1]);
-		auto mf = dyn_cast<arith::MulFOp>(tops[2]);
-		auto df = dyn_cast<arith::DivFOp>(tops[3]);
-		auto rd = dyn_cast<math::RoundEvenOp>(tops[4]);
-		auto af = dyn_cast<arith::AddFOp>(tops[5]);
-		auto mx = dyn_cast<arith::MaximumFOp>(tops[6]);
-		auto mn = dyn_cast<arith::MinimumFOp>(tops[7]);
-		auto fp = dyn_cast<arith::FPToSIOp>(tops[8]);
-		if (!addi || !sf2 || !mf || !df || !rd || !af || !mx || !mn || !fp)
-			return failure();
 		Value convBB = tbody.getArgument(convIdx);
 		Value biasBB = tbody.getArgument(biasIdx);
-		Value lhsA = addi.getLhs(), rhsA = addi.getRhs();
-		if (!((lhsA == convBB && rhsA == biasBB) ||
-				(lhsA == biasBB && rhsA == convBB)))
+		auto addi = convBB.hasOneUse()
+			? dyn_cast<arith::AddIOp>(*convBB.user_begin())
+			: nullptr;
+		if (!addi || !llvm::is_contained(addi->getOperands(), biasBB))
 			return failure();
-		if (sf2.getIn() != addi.getResult())
+		std::optional<ConvStore> store = matchConvStore(addi);
+		if (!store || tbody.getTerminator()->getOperand(0) != store->stored)
 			return failure();
-		if (mf.getLhs() != sf2.getResult())
-			return failure();
-		if (df.getLhs() != mf.getResult())
-			return failure();
-		if (rd.getOperand() != df.getResult())
-			return failure();
-		if (af.getLhs() != rd.getResult())
-			return failure();
-		if (mx.getLhs() != af.getResult())
-			return failure();
-		if (mn.getLhs() != mx.getResult())
-			return failure();
-		if (fp.getIn() != mn.getResult())
-			return failure();
-		if (!tailRelu) {
-			if (tyield.getOperand(0) != fp.getResult())
-				return failure();
-		} else {
-			Value relu = tyield.getOperand(0);
-			if (auto requant = relu.getDefiningOp<arith::FPToSIOp>()) {
-				relu = tops[10]->getResult(0);
-				if (!isIdentityRequant(requant, relu))
-					return failure();
-			}
-			if (matchReluSource(relu) != fp.getResult())
-				return failure();
-		}
-
-		auto fconst = [&](Value v) -> std::optional<double> {
-			auto cst = v.getDefiningOp<arith::ConstantOp>();
-			if (!cst)
-				return std::nullopt;
-			auto attr = dyn_cast<FloatAttr>(cst.getValue());
-			return attr ? std::optional<double>(attr.getValueAsDouble())
-						: std::nullopt;
-		};
-		auto zp = fconst(af.getRhs());
-		auto qmin = fconst(mx.getRhs());
-		auto qmax = fconst(mn.getRhs());
-		if (!zp || !qmin || !qmax)
-			return failure();
-		if (*zp != 0.0 || *qmin != -128.0 || *qmax != 127.0)
-			return failure();
-		auto scaleIn = fconst(mf.getRhs());
-		auto scaleOut = fconst(df.getRhs());
-		if (!scaleIn || !scaleOut || *scaleOut == 0.0)
-			return failure();
-		double net = *scaleIn / *scaleOut;
+		double net = store->scaleIn / store->scaleOut;
 
 		// Output layout: tail's output indexing map determines whether the
 		// output is HWC (identity) or transposed (e.g., HWC→CHW). Currently
 		// only handle identity output; if transposed, emit tile_conv into a
 		// fresh HWC alloca and rewrite the tail to a pure i8 transpose.
 		bool tailIsTranspose = !tailMaps[2].isIdentity();
+
+		if (!isPacked(inTy) || !isPacked(filTy) || !isPacked(biasTy))
+			return failure();
+		if (!tailIsTranspose) {
+			FailureOr<int64_t> pitch = getOutputRowPitchInPixels(tailOutTy);
+			bool isSquare = inTy.getDimSize(0) == inTy.getDimSize(1) &&
+				outTy.getDimSize(0) == outTy.getDimSize(1);
+			if (failed(pitch) || (*pitch != outTy.getDimSize(1) && !isSquare))
+				return failure();
+		}
 
 		if (failed(makeFoldOperandsAvailable(
 				ValueRange{tail.getDpsInits()[0], tail.getDpsInputs()[biasIdx]},
@@ -2387,7 +2207,7 @@ struct LowerBufferizedLinalgConvToTileConv final
 			/*inputDilation=*/(int64_t)1,
 			/*kernelDilation=*/(int64_t)1,
 			/*padding=*/(int64_t)0,
-			/*act=*/(int64_t)(tailRelu ? 1 : 0),
+			/*act=*/(int64_t)(store->relu ? 1 : 0),
 			/*scale=*/llvm::APFloat((float)net),
 			/*poolSize=*/(int64_t)0,
 			/*poolStride=*/(int64_t)0,
