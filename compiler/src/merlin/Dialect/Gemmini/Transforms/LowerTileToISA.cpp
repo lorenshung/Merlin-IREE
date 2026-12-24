@@ -30,6 +30,7 @@
 #include <cmath>
 #include <functional>
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ExactStore.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Int8Table.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
@@ -93,28 +94,53 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 		bool isSlow = llvm::any_of(
 			*body, [](Operation &o) { return isa<arith::DivFOp>(o); });
 		int64_t entries = 1 << (8 * function->inputs.size());
-		if (outType.getNumElements() < entries || !isSlow)
+		if (outType.getNumElements() < 256 || !isSlow)
 			return failure();
 		FailureOr<SmallVector<int8_t>> table = function->tabulate();
 		if (failed(table))
 			return failure();
+		// One lookup is faster than two and a sum, but the table of all pairs is
+		// too big for a small output.
+		std::optional<ShiftedSum> sum;
+		if (outType.getNumElements() < entries) {
+			sum = fitShiftedSum(*function, *table);
+			if (!sum)
+				return failure();
+		}
 
 		SymbolTable symbols(module);
 		Location loc = op.getLoc();
-		auto tableType = MemRefType::get({entries}, rewriter.getI8Type());
-		auto data = DenseElementsAttr::get(
-			RankedTensorType::get({entries}, rewriter.getI8Type()),
-			ArrayRef<int8_t>(*table));
-		OpBuilder moduleBuilder(module.getContext());
-		auto global = moduleBuilder.create<memref::GlobalOp>(loc,
-			"int8_epilogue_table", moduleBuilder.getStringAttr("private"),
-			tableType, data, /*constant=*/true, /*alignment=*/IntegerAttr());
-		symbols.insert(global, module.getBody()->begin());
-
-		rewriter.setInsertionPoint(op);
-		Value base = rewriter.create<memref::GetGlobalOp>(
-			loc, tableType, global.getSymName());
+		auto createTable = [&](DenseElementsAttr data) -> Value {
+			auto type = MemRefType::get(
+				data.getType().getShape(), data.getElementType());
+			OpBuilder moduleBuilder(module.getContext());
+			auto global = moduleBuilder.create<memref::GlobalOp>(loc,
+				"int8_epilogue_table", moduleBuilder.getStringAttr("private"),
+				type, data, /*constant=*/true, /*alignment=*/IntegerAttr());
+			symbols.insert(global, module.getBody()->begin());
+			OpBuilder::InsertionGuard guard(rewriter);
+			rewriter.setInsertionPoint(op);
+			return rewriter.create<memref::GetGlobalOp>(
+				loc, type, global.getSymName());
+		};
 		rewriter.setInsertionPoint(body->getTerminator());
+		if (sum) {
+			auto lookUp = [&](ArrayRef<int32_t> values, Value input) -> Value {
+				Value base = createTable(rewriter.getI32TensorAttr(values));
+				Value index = rewriter.create<arith::IndexCastUIOp>(
+					loc, rewriter.getIndexType(), input);
+				return rewriter.create<memref::LoadOp>(loc, base, index);
+			};
+			Value result = createShiftedSum(rewriter, loc, *sum,
+				lookUp(sum->first, function->inputs[0]),
+				lookUp(sum->second, function->inputs[1]));
+			rewriter.modifyOpInPlace(body->getTerminator(),
+				[&] { body->getTerminator()->setOperand(0, result); });
+			return success();
+		}
+		Value base = createTable(DenseElementsAttr::get(
+			RankedTensorType::get({entries}, rewriter.getI8Type()),
+			ArrayRef<int8_t>(*table)));
 		Value index;
 		for (Value input : function->inputs) {
 			Value byte = rewriter.create<arith::IndexCastUIOp>(
@@ -134,12 +160,15 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 	}
 };
 
-static linalg::FillOp findZeroInitializer(linalg::MatmulOp matmul, Value out) {
+/// The fill that sets every element of `out` to the integer `start` before
+/// `matmul` accumulates into it. Null if there is none.
+static linalg::FillOp findConstantInitializer(
+	linalg::MatmulOp matmul, Value out, IntegerAttr &start) {
 	for (Operation *prev = matmul->getPrevNode(); prev;
 		prev = prev->getPrevNode()) {
 		if (auto fill = dyn_cast<linalg::FillOp>(prev)) {
 			if (fill.getOutputs()[0] != out ||
-				!matchPattern(fill.getInputs()[0], m_Zero()))
+				!matchPattern(fill.getInputs()[0], m_Constant(&start)))
 				return nullptr;
 			return fill;
 		}
@@ -352,8 +381,8 @@ tryMatchF32BiasI32ToI8Rescale(linalg::MatmulOp matmul) {
 			*inputScale != *biasScale || *zp != 0.0 || *lo != -128.0 ||
 			*hi != 127.0)
 			continue;
-		double net = *inputScale / *outputScale;
-		if (!std::isfinite(net) || net <= 0.0)
+		std::optional<float> net = fitStoreScale(*inputScale, *outputScale);
+		if (!net)
 			continue;
 
 		for (Operation *destUser : matmulDest.getUsers()) {
@@ -366,7 +395,7 @@ tryMatchF32BiasI32ToI8Rescale(linalg::MatmulOp matmul) {
 		}
 		return F32BiasRescaleFoldMatch{gen, gen.getDpsInits()[0],
 			gen.getDpsInputs()[1], static_cast<float>(*inputScale),
-			static_cast<float>(net)};
+			*net};
 	}
 	return std::nullopt;
 }
@@ -558,16 +587,15 @@ static bool matchRescaleBody(
 		cursor = innerRound.getOperand();
 	}
 
-	auto divf = cursor.getDefiningOp<arith::DivFOp>();
-	if (!divf)
-		return false;
-	auto outScaleCst = divf.getRhs().getDefiningOp<arith::ConstantOp>();
-	if (!outScaleCst)
-		return false;
-	auto outScaleAttr = dyn_cast<FloatAttr>(outScaleCst.getValue());
-	if (!outScaleAttr)
-		return false;
-	auto mulf = divf.getLhs().getDefiningOp<arith::MulFOp>();
+	double outScale = 1.0; // IREE folds a division by one
+	if (auto divf = cursor.getDefiningOp<arith::DivFOp>()) {
+		FloatAttr divisor;
+		if (!matchPattern(divf.getRhs(), m_Constant(&divisor)))
+			return false;
+		outScale = divisor.getValueAsDouble();
+		cursor = divf.getLhs();
+	}
+	auto mulf = cursor.getDefiningOp<arith::MulFOp>();
 	if (!mulf)
 		return false;
 	auto inScaleCst = mulf.getRhs().getDefiningOp<arith::ConstantOp>();
@@ -580,13 +608,13 @@ static bool matchRescaleBody(
 	if (!inSitofp || inSitofp.getIn() != bbIn)
 		return false;
 
-	double outScale = outScaleAttr.getValueAsDouble();
 	if (outScale == 0.0)
 		return false;
-	double net = inScaleAttr.getValueAsDouble() / outScale;
-	if (!std::isfinite(net) || net <= 0.0)
+	std::optional<float> net =
+		fitStoreScale(inScaleAttr.getValueAsDouble(), outScale);
+	if (!net)
 		return false;
-	netScale = static_cast<float>(net);
+	netScale = *net;
 	relu |= static_cast<bool>(outerReluSource);
 	return true;
 }
@@ -771,8 +799,8 @@ static std::optional<RescaleFoldMatch> tryMatchI32ToI8Rescale(
 			auto outScale = matchSplitScaledF32ToI8Body(terminal);
 			if (!outScale)
 				continue;
-			double net = *inScale / *outScale;
-			if (!std::isfinite(net) || net <= 0.0)
+			std::optional<float> net = fitStoreScale(*inScale, *outScale);
+			if (!net)
 				continue;
 
 			bool tmpHasUnexpectedUser = false;
@@ -791,7 +819,7 @@ static std::optional<RescaleFoldMatch> tryMatchI32ToI8Rescale(
 
 			preRescale = candidate;
 			rescale = terminal;
-			splitNetScale = static_cast<float>(net);
+			splitNetScale = *net;
 			break;
 		}
 	}
@@ -1047,15 +1075,15 @@ static std::optional<ChainedResidualFoldMatch> tryMatchChainedResidualRescale(
 	auto scaleInt = getF32(df0.getRhs());
 	if (!scaleIn || !scaleInt || *scaleInt == 0.0)
 		return std::nullopt;
-	double net = *scaleIn / *scaleInt;
-	if (!std::isfinite(net) || net <= 0.0)
+	std::optional<float> net = fitStoreScale(*scaleIn, *scaleInt);
+	if (!net)
 		return std::nullopt;
 
 	ChainedResidualFoldMatch m;
 	m.biasAddOp = biasAdd;
 	m.rescaleOp = chained;
 	m.biasMemRef = biasVal;
-	m.accScale = static_cast<float>(net);
+	m.accScale = *net;
 	m.scaleResVal = mf_r.getRhs();
 	m.scaleIntVal = mf_i.getRhs();
 	m.scaleOutVal = df1.getRhs();
@@ -1254,15 +1282,15 @@ static std::optional<HeadRescaleSplitMatch> tryMatchHeadRescaleAndSplit(
 	auto scaleInt = getF32(df.getRhs());
 	if (!scaleIn || !scaleInt || *scaleInt == 0.0)
 		return std::nullopt;
-	double net = *scaleIn / *scaleInt;
-	if (!std::isfinite(net) || net <= 0.0)
+	std::optional<float> net = fitStoreScale(*scaleIn, *scaleInt);
+	if (!net)
 		return std::nullopt;
 
 	HeadRescaleSplitMatch m;
 	m.biasAddOp = biasAdd;
 	m.chainedOp = chained;
 	m.biasMemRef = biasVal;
-	m.accScale = static_cast<float>(net);
+	m.accScale = *net;
 	m.sourceInputIndex = sourceInputIndex;
 	m.headOpStart = headOpStart;
 	return m;
@@ -1432,6 +1460,28 @@ static Value getInt8Destination(linalg::GenericOp epilogue, Value acc,
 }
 
 // Gemmini replays a one-row D across every output row.
+/// A 1xN bias on the stack that holds `bias` plus `start`. An empty `bias` counts
+/// as zero.
+static Value addToBias(Value bias, IntegerAttr start, int64_t size, Location loc,
+	PatternRewriter &rewriter) {
+	Value sum = rewriter.create<memref::AllocaOp>(
+		loc, MemRefType::get({1, size}, rewriter.getI32Type()));
+	Value constant = rewriter.create<arith::ConstantOp>(loc, start);
+	if (cast<MemRefType>(bias.getType()).getNumElements() == 0) {
+		rewriter.create<linalg::FillOp>(loc, constant, sum);
+		return sum;
+	}
+	AffineMap map = rewriter.getMultiDimIdentityMap(2);
+	SmallVector<utils::IteratorType> loops(2, utils::IteratorType::parallel);
+	rewriter.create<linalg::GenericOp>(loc, bias, sum,
+		ArrayRef<AffineMap>{map, map}, loops,
+		[&](OpBuilder &b, Location l, ValueRange args) {
+			b.create<linalg::YieldOp>(
+				l, b.create<arith::AddIOp>(l, args[0], constant).getResult());
+		});
+	return sum;
+}
+
 static Value getBiasOperand(Value bias, bool &repeatingBias, Location loc,
 	PatternRewriter &rewriter) {
 	auto type = cast<MemRefType>(bias.getType());
@@ -1491,7 +1541,9 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 
 
 		// Search before creating the allocas below, which would end the search.
-		linalg::FillOp zeroInitializer = findZeroInitializer(op, out);
+		IntegerAttr start;
+		linalg::FillOp initializer = findConstantInitializer(op, out, start);
+		bool startsAtZero = !initializer || start.getValue().isZero();
 		Location loc = op.getLoc();
 
 		// 2026-05-19 BIAS-PATH REVERT: do not blindly alias D = out. Real
@@ -1603,7 +1655,7 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 		// canonical chipyard equivalent's 28K.
 		Value cArray = out;
 		bool hasExternalInitializer =
-			!zeroInitializer && hasExternalStorageProvenance(out);
+			!initializer && hasExternalStorageProvenance(out);
 		Value dArray = hasExternalInitializer ? out : emptyD;
 		llvm::APFloat accScale(identity);
 		bool fullCFinal = fullC;
@@ -1621,6 +1673,15 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
                 ValueRange{f32BiasFold->outI8, f32BiasFold->biasF32},
                 op, rewriter)))
           f32BiasFold.reset();
+		// Only a bias with one value per column can take a nonzero start.
+		auto takesStart = [&](Value bias) {
+			return startsAtZero || !bias ||
+				cast<MemRefType>(bias.getType()).getRank() == 1;
+		};
+		if (fold && !takesStart(fold->biasMemRef))
+			fold.reset();
+		if (!startsAtZero)
+			f32BiasFold.reset();
 		if (fold.has_value()) {
 			cArray = fold->outI8;
 			accScale = llvm::APFloat(fold->accScale);
@@ -1685,6 +1746,8 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
             if (chainedFold && failed(makeFoldOperandsAvailable(
                     ValueRange{chainedFold->biasMemRef}, op, rewriter)))
               chainedFold.reset();
+			if (chainedFold && !takesStart(chainedFold->biasMemRef))
+				chainedFold.reset();
 			if (chainedFold.has_value()) {
 				auto destTy = cast<MemRefType>(out.getType());
 				cArray = getInt8Destination(chainedFold->rescaleOp,
@@ -1708,6 +1771,8 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
                 if (headSplit && failed(makeFoldOperandsAvailable(
                         ValueRange{headSplit->biasMemRef}, op, rewriter)))
                   headSplit.reset();
+				if (headSplit && !takesStart(headSplit->biasMemRef))
+					headSplit.reset();
 				if (headSplit.has_value()) {
 					auto destTy = cast<MemRefType>(out.getType());
 					cArray = getInt8Destination(headSplit->chainedOp,
@@ -1724,6 +1789,10 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 			}
 		}
 
+		if (!startsAtZero)
+			dArray = addToBias(dArray, start,
+				cast<MemRefType>(out.getType()).getShape().back(), loc, rewriter);
+
 		rewriter.create<TileMatMulOp>(loc, lhs, rhs, cArray, dArray,
 			/*aScaleFactor=*/llvm::APFloat(identity),
 			/*bScaleFactor=*/llvm::APFloat(identity),
@@ -1738,8 +1807,8 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 			/*lowD=*/false,
 			/*weightA=*/0,
 			/*dataflow=*/static_cast<int64_t>(dataflow));
-		if (zeroInitializer)
-			rewriter.eraseOp(zeroInitializer);
+		if (initializer)
+			rewriter.eraseOp(initializer);
 		if (fold.has_value()) {
 			rewriter.eraseOp(fold->rescaleOp);
 			if (fold->preRescaleOp)
@@ -2033,7 +2102,6 @@ struct LowerBufferizedLinalgConvToTileConv final
 		std::optional<ConvStore> store = matchConvStore(acc);
 		if (!store || tbody.getTerminator()->getOperand(0) != store->stored)
 			return failure();
-		double net = store->scaleIn / store->scaleOut;
 
 		// Output layout: tail's output indexing map determines whether the
 		// output is HWC (identity) or transposed (e.g., HWC→CHW). Currently
@@ -2136,7 +2204,7 @@ struct LowerBufferizedLinalgConvToTileConv final
 			/*kernelDilation=*/(int64_t)1,
 			/*padding=*/(int64_t)0,
 			/*act=*/(int64_t)(store->relu ? 1 : 0),
-			/*scale=*/llvm::APFloat((float)net),
+			/*scale=*/llvm::APFloat(store->scale),
 			/*poolSize=*/(int64_t)0,
 			/*poolStride=*/(int64_t)0,
 			/*poolPadding=*/(int64_t)0,

@@ -3847,9 +3847,23 @@ static std::optional<Int8Sum> matchScaledCopy(linalg::GenericOp op) {
 	return plan;
 }
 
+/// Whether the one scale of `plan` rounds like the several steps of `op`.
+static bool isExactRescale(linalg::GenericOp op, const Int8Sum &plan) {
+	if (plan.loads.size() != 1 || plan.loads[0].scale == 1.0f || plan.widen)
+		return true;
+	std::optional<Int8Function> function =
+		matchInt8Function(op.getBody()->getTerminator()->getOperand(0),
+			/*throughProducers=*/false);
+	if (!function || function->inputs.size() != 1)
+		return false;
+	FailureOr<SmallVector<int8_t>> table = function->tabulate();
+	return succeeded(table) &&
+		computes({plan.loads[0].scale, plan.storeScale, plan.relu}, *table);
+}
+
 std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op) {
 	std::optional<Int8Sum> plan = matchLinearInt8Sum(op);
-	return plan ? plan : matchScaledCopy(op);
+	return plan && isExactRescale(op, *plan) ? plan : matchScaledCopy(op);
 }
 
 bool isStandaloneInt8Sum(linalg::GenericOp op) {

@@ -28,6 +28,7 @@ iree_lit_test_suite(
   "lower-intr-to-mmio.mlir"
   "lower-tile-to-isa.mlir"
   "lower-tile-to-loop-ws.mlir"
+  "matmul-exact-store.mlir"
   "matmul-lower-to-isa.mlir"
   "post-global-opt-hook.mlir"
   "translate-to-llvmir.mlir"

@@ -37,11 +37,30 @@ struct ScaledCopy {
 	bool relu;
 };
 
+/// Whether `copy` gives `table[uint8(x)]` for all 256 values of x.
+bool computes(const ScaledCopy &copy, ArrayRef<int8_t> table);
+
 /// Finds a pass that gives `table[uint8(x)]` for all 256 values of x.
 std::optional<ScaledCopy> fitScaledCopy(ArrayRef<int8_t> table);
 
+/// clip((first[uint8(x)] + second[uint8(y)]) >> shift, low, high), which Rocket
+/// computes without a float.
+struct ShiftedSum {
+	SmallVector<int32_t> first, second;
+	int64_t shift, low, high;
+};
+
+/// Finds a sum that gives `table`, the values of `function`, for all pairs of
+/// inputs. Fails unless `function` rounds a sum of two scaled inputs.
+std::optional<ShiftedSum> fitShiftedSum(
+	const Int8Function &function, ArrayRef<int8_t> table);
+
+/// The i8 result of `sum` from the two entries that its inputs select.
+Value createShiftedSum(OpBuilder &b, Location loc, const ShiftedSum &sum,
+	Value first, Value second);
+
 /// Replaces int8 elementwise steps on tensors with one pass through Gemmini's
-/// accumulator, or else with a 256-entry table.
+/// accumulator, or else with 256-entry tables.
 void populateInt8TablePatterns(RewritePatternSet &patterns);
 
 } // namespace mlir::iree_compiler::Gemmini

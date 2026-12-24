@@ -39,6 +39,7 @@ struct Int8Requant {
 	arith::MaximumFOp max;
 	arith::MinimumFOp min;
 	double scaleIn, scaleOut, zeroPoint, low, high;
+	float storeScale = 0; // only set by matchInt8Requant
 	Value getResult() const { return ops.back()->getResult(0); }
 };
 
@@ -47,13 +48,13 @@ struct Int8Requant {
 /// generic is the only consumer of the previous one.
 std::optional<Int8Requant> matchAnyInt8Requant(Value value);
 
-/// Matches only what Gemmini's store computes, which has no zero point and clips
-/// to the whole i8 range.
+/// Matches only what one Gemmini store computes exactly, and sets `storeScale`.
+/// It has no zero point and clips to the whole i8 range.
 std::optional<Int8Requant> matchInt8Requant(Value value);
 
 /// The store that ends a Gemmini convolution loop.
 struct ConvStore {
-	double scaleIn, scaleOut;
+	float scale;
 	bool relu;
 	Value stored;
 };
