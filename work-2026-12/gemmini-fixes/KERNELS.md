@@ -48,4 +48,4 @@ nconv_56_128_s2_relu_B               -     3,885,174
 nconv_28_128_nobias_B                -    12,803,615
 ```
 
-`att_qk_perhead` is 4.6% slower than October. `nconv_28_128_nobias_B` is about 9 times slower than the version with a bias and ReLU, because a convolution without a bias takes the slower matmul path.
+`att_qk_perhead` is 4.6% slower than October. `nconv_28_128_nobias_B` was slow in this build because a convolution without a bias took the matmul path. It now uses the convolution loop and takes 864,910 cycles on the U250, against 2,683,187 for the build just before that change.

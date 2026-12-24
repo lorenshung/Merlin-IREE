@@ -6,6 +6,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 
 namespace mlir::iree_compiler::Gemmini {
@@ -27,8 +28,9 @@ bool isPacked(MemRefType type);
 /// when the rows themselves are not contiguous.
 FailureOr<int64_t> getOutputRowPitchInPixels(MemRefType type);
 
-/// The eight scalar ops of a symmetric i32 -> i8 requantization:
+/// The scalar ops of a symmetric i32 -> i8 requantization:
 ///   i8(min(max(round(f32(x) * scaleIn / scaleOut) + 0, -128), 127)).
+/// scaleOut is 1 when there is no division.
 struct Int8Requant {
 	SmallVector<Operation *, 8> ops;
 	double scaleIn, scaleOut;
@@ -47,9 +49,19 @@ struct ConvStore {
 	Value stored;
 };
 
-/// Matches a requantization of `biased`, optionally followed by a ReLU, with
-/// nothing after it that IREE would fuse into the same dispatch.
+/// Matches a requantization of `biased`, optionally followed by a ReLU.
 std::optional<ConvStore> matchConvStore(Value biased);
+
+/// Whether nothing reads `stored` that IREE would fuse into the same dispatch.
+bool endsConvDispatch(Value stored);
+
+/// Splits the elementwise generic around `scalar` so that a tensor holds it, and
+/// returns that tensor. Fails if the generic cannot be split.
+FailureOr<Value> splitAfter(Value scalar, RewriterBase &rewriter);
+
+/// Rewrites every spelling of an int8 ReLU, before or after requantization, into
+/// the select that matchReluSource accepts.
+void populateReluNormalizationPatterns(RewritePatternSet &patterns);
 
 /// The scalar that `tensor` becomes in the elementwise linalg.generic that is its
 /// only consumer, looking through reshapes. Null if there is none.

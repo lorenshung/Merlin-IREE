@@ -1,0 +1,78 @@
+Script started on 2026-12-23 18:26:24-08:00 [COMMAND="stty intr ^] &&  ./FireSim-xilinx_alveo_u250 +permissive   +macaddr0=00:12:6D:00:00:02 +niclog0=niclog0  +trace-select=1 +trace-start=0 +trace-end=-1 +trace-output-format=0 +dwarf-file-name=iree-kernels0-iree-kernels.elf-dwarf +autocounter-readrate=0 +autocounter-filename-base=AUTOCOUNTERFILE  +print-start=0 +print-end=-1 +linklatency0=6405 +netbw0=200 +shmemportname0=default  +domain=0x0000 +bus=0x42 +device=0x00 +function=0x0 +bar=0x0 +pci-vendor=0x10ee +pci-device=0x903f +permissive-off +prog0=iree-kernels0-iree-kernels.elf   && stty intr ^c" TERM="screen" TTY="/dev/pts/14" COLUMNS="80" LINES="24"]
++domain found: 0x0000
++bus found: 0x42
++device found: 0x00
++function found: 0x0
++bar found: 0x0
+Using: 0000:42:00.0, BAR ID: 0, PCI Vendor ID: 0x10ee, PCI Device ID: 0x903f
+Opening /sys/bus/pci/devices/0000:42:00.0/vendor
+Opening /sys/bus/pci/devices/0000:42:00.0/device
+examining xdma/.
+examining xdma/..
+examining xdma/xdma0_h2c_0
+Using xdma write queue: /dev/xdma0_h2c_0
+Using xdma read queue: /dev/xdma0_c2h_0
+widget_registry_t::add_widget(StreamEngine)
+cpu2fpga: 0, fpga2cpu: 1
+UART0 is here (stdin/stdout).
+TraceRV 0: Tracing disabled, since +tracefile was not provided.
+command line for program 0. argc=24:
++permissive +macaddr0=00:12:6D:00:00:02 +niclog0=niclog0 +trace-select=1 +trace-start=0 +trace-end=-1 +trace-output-format=0 +dwarf-file-name=iree-kernels0-iree-kernels.elf-dwarf +autocounter-readrate=0 +autocounter-filename-base=AUTOCOUNTERFILE +print-start=0 +print-end=-1 +linklatency0=6405 +netbw0=200 +shmemportname0=default +domain=0x0000 +bus=0x42 +device=0x00 +function=0x0 +bar=0x0 +pci-vendor=0x10ee +pci-device=0x903f +permissive-off iree-kernels0-iree-kernels.elf 
+FireSim fingerprint: 0x46697265
+TracerV: Trigger enabled from 0 to 18446744073709551615 cycles
+Commencing simulation.
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+tsibridge_t::tick skipping tick
+MODEL_BEGIN s21 entry=module.main vmfb=84455 inputs=1 invokes=1 load_cycles=735796
+INVOKE 0 cycles=1140102 instret=631788
+TRACE_BEGIN 0
+PERFX_TRACE count=19 dropped=0 origin=36088839
+PERFX,0,46719,78686,0,2,1,1,main_dispatch_0_slow_memcpy
+PERFX,1,104352,113741,1,1,1,1,main_dispatch_1_conv_16x16x32x3x3x16_i8xi8xi32
+PERFX,2,131724,188854,2,3,1,1,main_dispatch_2_slow_memcpy
+PERFX,3,219650,294492,3,16,1,1,main_dispatch_3_generic_16x16x3x3x2_i64
+PERFX,4,297996,308587,4,1,1,1,main_dispatch_4_matmul_256x32x144_i8xi8xi32
+PERFX,5,334728,369105,5,2,1,1,main_dispatch_5_slow_memcpy
+PERFX,6,398865,454283,6,16,1,1,main_dispatch_6_generic_16x16x3x3x2_i64
+PERFX,7,457344,467538,7,1,1,1,main_dispatch_7_matmul_256x32x144_i8xi8xi32
+PERFX,8,491465,518723,0,2,1,1,main_dispatch_0_slow_memcpy
+PERFX,9,546570,600934,8,16,1,1,main_dispatch_9_generic_16x16x3x3x2_i64
+PERFX,10,604276,619879,9,1,1,1,main_dispatch_10_matmul_256x32x144_i8xi8xi32
+PERFX,11,644490,738279,10,3,1,1,main_dispatch_11_slow_memcpy
+PERFX,12,760158,769713,11,1,1,1,main_dispatch_12_conv_16x16x32x3x3x16_i8xi8xi32
+PERFX,13,785950,816192,12,2,1,1,main_dispatch_13_slow_memcpy
+PERFX,14,844124,943027,13,16,1,1,main_dispatch_14_generic_16x16x3x5x2_i64
+PERFX,15,946649,961116,14,1,1,1,main_dispatch_15_matmul_256x32x240_i8xi8xi32
+PERFX,16,993889,1022055,0,2,1,1,main_dispatch_0_slow_memcpy
+PERFX,17,1024294,1073322,15,16,1,1,main_dispatch_17_generic_16x16x3x3x2_i64
+PERFX,18,1076327,1086485,16,1,1,1,main_dispatch_18_matmul_256x32x144_i8xi8xi32
+PERFX_END
+CHECK 0 out=0 n=2048 errors=14 max_abs=0 argmax=1364 ref_argmax=1364 fnv=401945581de6cdd2
+CHECK 0 out=1 n=2048 errors=20 max_abs=0 argmax=1324 ref_argmax=1324 fnv=42ebe9071b4cc722
+CHECK 0 out=2 n=2048 errors=17 max_abs=0 argmax=1498 ref_argmax=1498 fnv=362829c2a1b6a957
+CHECK 0 out=3 n=2048 errors=19 max_abs=0 argmax=1364 ref_argmax=1364 fnv=aec7f5b4be80c238
+CHECK 0 out=4 n=2048 errors=13 max_abs=0 argmax=684 ref_argmax=684 fnv=929e22f991ad7db3
+CHECK 0 out=5 n=2048 errors=31 max_abs=0 argmax=1411 ref_argmax=1411 fnv=ca493fbc9d0c1c9b
+CHECK 0 out=6 n=2048 errors=16 max_abs=0 argmax=1364 ref_argmax=1364 fnv=0ae55ce8eae4df40
+MODEL_DONE 7
+*** FAILED *** (tohost = 2)
+
+Simulation complete.
+*** FAILED *** (code = 2) after 1164768467 cycles
+
+Emulation Performance Summary
+------------------------------
+Wallclock Time Elapsed: 39.1 s
+Host Frequency: 30.000 MHz
+Target Cycles Emulated: 1164768467
+Effective Target Frequency: 29.795 MHz
+FMR: 1.01
+Note: The latter three figures are based on the fastest target clock.
+
+Script done on 2026-12-23 18:27:03-08:00 [COMMAND_EXIT_CODE="2"]

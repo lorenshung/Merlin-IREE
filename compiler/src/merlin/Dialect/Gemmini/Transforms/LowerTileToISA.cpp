@@ -2081,40 +2081,39 @@ struct LowerBufferizedLinalgConvToTileConv final
 		if (!tail)
 			return failure();
 
-		// The tail must take (conv_i32, bias_i32) and write i8.
-		if (tail.getNumDpsInputs() != 2 || tail.getNumDpsInits() != 1)
+		// The tail must take conv_i32 and an optional bias_i32, and write i8.
+		bool hasBias = tail.getNumDpsInputs() == 2;
+		if ((!hasBias && tail.getNumDpsInputs() != 1) ||
+			tail.getNumDpsInits() != 1)
 			return failure();
 		auto tailOutTy = dyn_cast<MemRefType>(tail.getDpsInits()[0].getType());
 		if (!tailOutTy || !tailOutTy.getElementType().isSignlessInteger(8))
 			return failure();
-		int convIdx = -1, biasIdx = -1;
-		if (tail.getDpsInputs()[0] == convDest) {
-			convIdx = 0;
-			biasIdx = 1;
-		} else if (tail.getDpsInputs()[1] == convDest) {
-			convIdx = 1;
-			biasIdx = 0;
-		} else {
-			return failure();
-		}
-		auto biasTy =
-			dyn_cast<MemRefType>(tail.getDpsInputs()[biasIdx].getType());
-		if (!biasTy || !biasTy.getElementType().isSignlessInteger(32))
+		int convIdx = tail.getDpsInputs()[0] == convDest ? 0 : 1;
+		if (convIdx == 1 && (!hasBias || tail.getDpsInputs()[1] != convDest))
 			return failure();
 		auto tailMaps = tail.getIndexingMapsArray();
-		if (tailMaps.size() != 3)
-			return failure();
-		if (!tailMaps[convIdx].isIdentity() || !isPerChannelBias(tailMaps[biasIdx]))
+		if (!tailMaps[convIdx].isIdentity())
 			return failure();
 		Block &tbody = tail.getRegion().front();
-		Value convBB = tbody.getArgument(convIdx);
-		Value biasBB = tbody.getArgument(biasIdx);
-		auto addi = convBB.hasOneUse()
-			? dyn_cast<arith::AddIOp>(*convBB.user_begin())
-			: nullptr;
-		if (!addi || !llvm::is_contained(addi->getOperands(), biasBB))
-			return failure();
-		std::optional<ConvStore> store = matchConvStore(addi);
+		Value acc = tbody.getArgument(convIdx), bias;
+		if (hasBias) {
+			int biasIdx = 1 - convIdx;
+			bias = tail.getDpsInputs()[biasIdx];
+			auto biasTy = dyn_cast<MemRefType>(bias.getType());
+			if (!biasTy || !biasTy.getElementType().isSignlessInteger(32) ||
+				!isPacked(biasTy) || !isPerChannelBias(tailMaps[biasIdx]))
+				return failure();
+			auto addi = acc.hasOneUse()
+				? dyn_cast<arith::AddIOp>(*acc.user_begin())
+				: nullptr;
+			if (!addi ||
+				!llvm::is_contained(
+					addi->getOperands(), tbody.getArgument(biasIdx)))
+				return failure();
+			acc = addi;
+		}
+		std::optional<ConvStore> store = matchConvStore(acc);
 		if (!store || tbody.getTerminator()->getOperand(0) != store->stored)
 			return failure();
 		double net = store->scaleIn / store->scaleOut;
@@ -2123,9 +2122,9 @@ struct LowerBufferizedLinalgConvToTileConv final
 		// output is HWC (identity) or transposed (e.g., HWC→CHW). Currently
 		// only handle identity output; if transposed, emit tile_conv into a
 		// fresh HWC alloca and rewrite the tail to a pure i8 transpose.
-		bool tailIsTranspose = !tailMaps[2].isIdentity();
+		bool tailIsTranspose = !tailMaps.back().isIdentity();
 
-		if (!isPacked(inTy) || !isPacked(filTy) || !isPacked(biasTy))
+		if (!isPacked(inTy) || !isPacked(filTy))
 			return failure();
 		if (!tailIsTranspose) {
 			FailureOr<int64_t> pitch = getOutputRowPitchInPixels(tailOutTy);
@@ -2135,9 +2134,10 @@ struct LowerBufferizedLinalgConvToTileConv final
 				return failure();
 		}
 
-		if (failed(makeFoldOperandsAvailable(
-				ValueRange{tail.getDpsInits()[0], tail.getDpsInputs()[biasIdx]},
-				op, rewriter)))
+		SmallVector<Value> operands = {tail.getDpsInits()[0]};
+		if (hasBias)
+			operands.push_back(bias);
+		if (failed(makeFoldOperandsAvailable(operands, op, rewriter)))
 			return failure();
 
 		Location loc = op.getLoc();
@@ -2179,7 +2179,14 @@ struct LowerBufferizedLinalgConvToTileConv final
 		}
 
 		// Bias plumbing. TileConvOp expects a memref bias (rank-1 F).
-		Value biasMemRef = tail.getDpsInputs()[biasIdx];
+		if (!hasBias) {
+			bias = rewriter.create<memref::AllocaOp>(loc,
+				MemRefType::get(
+					{outTy.getDimSize(2)}, rewriter.getI32Type()));
+			Value zero = rewriter.create<arith::ConstantOp>(
+				loc, rewriter.getI32IntegerAttr(0));
+			rewriter.create<linalg::FillOp>(loc, zero, bias);
+		}
 
 		// Emit the tile_conv. Out dims pulled from the output type; kernel
 		// dim from the filter.
@@ -2194,7 +2201,7 @@ struct LowerBufferizedLinalgConvToTileConv final
 			inputNHWC, // input (NHWC)
 			tileConvOut, // output (NHWC i8)
 			op.getDpsInputs()[1], // weights (HWCF)
-			biasMemRef, // bias (F)
+			bias, // bias (F)
 			outRowDim, outColDim, kernelDim,
 			/*stride=*/stride,
 			/*inputDilation=*/(int64_t)1,
@@ -2216,7 +2223,7 @@ struct LowerBufferizedLinalgConvToTileConv final
 			// ins(hwc_alloca), outs(original_outs), body = yield %in.
 			OpBuilder::InsertionGuard g(rewriter);
 			rewriter.setInsertionPoint(tail);
-			SmallVector<AffineMap> newMaps = {tailMaps[convIdx], tailMaps[2]};
+			SmallVector<AffineMap> newMaps = {tailMaps[convIdx], tailMaps.back()};
 			SmallVector<utils::IteratorType> newIter;
 			for (auto t : tail.getIteratorTypesArray())
 				newIter.push_back(t);

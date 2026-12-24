@@ -20,6 +20,7 @@ iree_lit_test_suite(
   "fp8-no-convert.mlir"
   "fuse-matmul-rescale.mlir"
   "preprocess-pool-qdq-cancel.mlir"
+  "preprocess-conv-store.mlir"
   "legalize-for-llvm-export.mlir"
   "lower-gemmini-to-iree.mlir"
   "lower-intr-to-mmio.mlir"

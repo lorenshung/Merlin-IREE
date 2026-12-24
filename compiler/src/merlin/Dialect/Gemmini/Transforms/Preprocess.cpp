@@ -1376,24 +1376,57 @@ static bool readsPerChannelBias(OpOperand *bias) {
 	return isPerChannelBias(map);
 }
 
-static bool fitsConvLoop(linalg::GenericOp conv) {
+static std::optional<ConvStore> matchConvLoop(linalg::GenericOp conv) {
 	// IREE fuses a slice into the convolution, which leaves gaps between rows.
 	if (!getConvLoopStride(conv) ||
 		conv.getDpsInputs()[0].getDefiningOp<tensor::ExtractSliceOp>())
-		return false;
+		return std::nullopt;
 	Value acc = getElementwiseUse(conv.getResult(0));
 	if (!acc || !acc.hasOneUse())
-		return false;
+		return std::nullopt;
 	auto add = dyn_cast<arith::AddIOp>(*acc.user_begin());
 	if (!add)
-		return false;
+		return matchConvStore(acc);
 	auto bias = dyn_cast<BlockArgument>(
 		add.getLhs() == acc ? add.getRhs() : add.getLhs());
 	auto generic = cast<linalg::GenericOp>(add->getParentOp());
-	return bias && bias.getArgNumber() < generic.getNumDpsInputs() &&
-		readsPerChannelBias(generic.getDpsInputOperand(bias.getArgNumber())) &&
-		matchConvStore(add);
+	if (!bias || bias.getArgNumber() >= generic.getNumDpsInputs() ||
+		!readsPerChannelBias(generic.getDpsInputOperand(bias.getArgNumber())))
+		return std::nullopt;
+	return matchConvStore(add);
 }
+
+static bool isInt8Conv(linalg::GenericOp conv) {
+	return conv.hasPureTensorSemantics() && conv.getNumLoops() == 6 &&
+		conv.getNumDpsInputs() == 2 && conv.getNumDpsInits() == 1 &&
+		getElementTypeOrSelf(conv.getDpsInputs()[0]).isInteger(8) &&
+		getElementTypeOrSelf(conv.getDpsInputs()[1]).isInteger(8) &&
+		getElementTypeOrSelf(conv.getDpsInits()[0]).isInteger(32) &&
+		isMulAccBody(conv);
+}
+
+// Gemmini's convolution loop stores i8 and can apply a ReLU. Anything after that
+// goes into a dispatch of its own, so that it does not cost the loop.
+struct EndConvDispatchAtStorePattern final
+	: OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp conv, PatternRewriter &rewriter) const override {
+		std::optional<ConvStore> store =
+			isInt8Conv(conv) ? matchConvLoop(conv) : std::nullopt;
+		if (!store || endsConvDispatch(store->stored))
+			return failure();
+		FailureOr<Value> tensor = splitAfter(store->stored, rewriter);
+		if (failed(tensor))
+			return failure();
+		rewriter.setInsertionPointAfterValue(*tensor);
+		auto barrier = rewriter.create<IREE::TensorExt::ComputeBarrierStartOp>(
+			conv.getLoc(), *tensor);
+		rewriter.replaceAllUsesExcept(*tensor, barrier.getResult(), barrier);
+		return success();
+	}
+};
 
 // An fp32 convolution runs on Rocket and would jump a whole row of filters
 // between multiplies.
@@ -1420,10 +1453,10 @@ struct GatherConvWindowsToMatmulPattern final
 		if (!featType || !weightType || !outType || !featType.hasStaticShape() ||
 			!weightType.hasStaticShape() || !outType.hasStaticShape())
 			return failure();
-		bool isInt8 = featType.getElementType().isInteger(8) &&
-			weightType.getElementType().isInteger(8) &&
-			outType.getElementType().isInteger(32) && isMulAccBody(conv) &&
-			!fitsConvLoop(conv);
+		std::optional<ConvStore> store =
+			isInt8Conv(conv) ? matchConvLoop(conv) : std::nullopt;
+		bool isInt8 = isInt8Conv(conv) &&
+			!(store && endsConvDispatch(store->stored));
 		bool isFloat = weightType.getElementType().isF32() &&
 			outType.getElementType().isF32() && isFloatMulAccBody(conv);
 		if (!isInt8 && !isFloat)
@@ -1952,6 +1985,15 @@ struct GemminiPreprocessPass final
 	}
 
 	void runOnOperation() override {
+		RewritePatternSet stores(&getContext());
+		populateReluNormalizationPatterns(stores);
+		if (failed(applyPatternsGreedily(getOperation(), std::move(stores))))
+			return signalPassFailure();
+		RewritePatternSet splits(&getContext());
+		splits.add<EndConvDispatchAtStorePattern>(&getContext());
+		if (failed(applyPatternsGreedily(getOperation(), std::move(splits))))
+			return signalPassFailure();
+
 		RewritePatternSet patterns(&getContext());
 		// SplitRescaleHeadFromActivationTailPattern is defined but not
 		// registered: at post-global-opt, IREE has already broken the

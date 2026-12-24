@@ -164,7 +164,10 @@ func.func @zero_point(%x: tensor<17x17x4xi8>, %w: tensor<3x3x4x16xi8>, %bias: te
 }
 
 // CHECK-LABEL: func.func @shortcut_add
-//       CHECK:   linalg.matmul ins({{.*}} : tensor<64x36xi8>, tensor<36x16xi8>)
+//   CHECK-NOT:   linalg.matmul
+//       CHECK:   %[[STORE:.+]] = iree_tensor_ext.compute_barrier.start
+//       CHECK:   linalg.generic {{.*}}%[[STORE]]
+//       CHECK:   return
 func.func @shortcut_add(%x: tensor<17x17x4xi8>, %w: tensor<3x3x4x16xi8>, %bias: tensor<16xi32>, %init: tensor<8x8x16xi32>, %y: tensor<8x8x16xf32>) -> tensor<8x8x16xi8> {
   %scale_in = arith.constant 0.25 : f32
   %scale_out = arith.constant 400.0 : f32

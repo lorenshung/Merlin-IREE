@@ -4,6 +4,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/PatternMatch.h"
 
 namespace mlir::iree_compiler::Gemmini {
 
@@ -120,9 +121,11 @@ std::optional<Int8Requant> matchInt8Requant(Value value) {
 	};
 	std::optional<double> scaleIn, scaleOut, zeroPoint, low, high;
 	if (!step.operator()<arith::SIToFPOp>() ||
-		!step.operator()<arith::MulFOp>(&scaleIn) ||
-		!step.operator()<arith::DivFOp>(&scaleOut) ||
-		!step.operator()<math::RoundEvenOp>() ||
+		!step.operator()<arith::MulFOp>(&scaleIn))
+		return std::nullopt;
+	if (!step.operator()<arith::DivFOp>(&scaleOut))
+		scaleOut = 1.0;
+	if (!step.operator()<math::RoundEvenOp>() ||
 		!step.operator()<arith::AddFOp>(&zeroPoint) ||
 		!step.operator()<arith::MaximumFOp>(&low) ||
 		!step.operator()<arith::MinimumFOp>(&high) ||
@@ -198,6 +201,12 @@ static bool isDequantizedElsewhere(Value stored) {
 	return getElementTypeOrSelf(result).isF32() && !getElementwiseUse(result);
 }
 
+bool endsConvDispatch(Value stored) {
+	bool isLast =
+		stored.hasOneUse() && isa<linalg::YieldOp>(*stored.user_begin());
+	return isLast || isDequantizedElsewhere(stored);
+}
+
 std::optional<ConvStore> matchConvStore(Value biased) {
 	std::optional<Int8Requant> requant = matchInt8Requant(biased);
 	if (!requant)
@@ -212,11 +221,309 @@ std::optional<ConvStore> matchConvStore(Value biased) {
 			break;
 		stored = followIntoConsumer(next);
 	}
-	bool isLast =
-		stored.hasOneUse() && isa<linalg::YieldOp>(*stored.user_begin());
-	if (!isLast && !isDequantizedElsewhere(stored))
-		return std::nullopt;
 	return ConvStore{requant->scaleIn, requant->scaleOut, relu, stored};
+}
+
+static bool isElementwise(Operation *op) {
+	auto generic = dyn_cast<linalg::GenericOp>(op);
+	return generic && generic.hasPureTensorSemantics() &&
+		generic.getNumResults() == 1 &&
+		generic.getNumParallelLoops() == generic.getNumLoops();
+}
+
+static bool isZero(Value value) {
+	return matchPattern(value, m_Zero()) || matchPattern(value, m_AnyZeroFloat());
+}
+
+/// Returns x when `value` is max(x, 0) in any integer or float spelling. The
+/// float forms agree only when x is never NaN.
+static Value matchAnyReluSource(Value value) {
+	Operation *op = value.getDefiningOp();
+	if (isa_and_nonnull<arith::MaxSIOp, arith::MaximumFOp, arith::MaxNumFOp>(op))
+		return isZero(op->getOperand(1)) ? op->getOperand(0) : nullptr;
+	auto select = dyn_cast_or_null<arith::SelectOp>(op);
+	Operation *compare =
+		select ? select.getCondition().getDefiningOp() : nullptr;
+	if (!compare || compare->getNumOperands() != 2 ||
+		!isZero(compare->getOperand(1)))
+		return nullptr;
+	bool keepsPositive, keepsNegative;
+	if (auto cmp = dyn_cast<arith::CmpIOp>(compare)) {
+		using P = arith::CmpIPredicate;
+		keepsPositive =
+			llvm::is_contained({P::sgt, P::sge}, cmp.getPredicate());
+		keepsNegative =
+			llvm::is_contained({P::slt, P::sle}, cmp.getPredicate());
+	} else if (auto cmp = dyn_cast<arith::CmpFOp>(compare)) {
+		using P = arith::CmpFPredicate;
+		keepsPositive = llvm::is_contained(
+			{P::OGT, P::OGE, P::UGT, P::UGE}, cmp.getPredicate());
+		keepsNegative = llvm::is_contained(
+			{P::OLT, P::OLE, P::ULT, P::ULE}, cmp.getPredicate());
+	} else {
+		return nullptr;
+	}
+	Value kept = keepsPositive ? select.getTrueValue() : select.getFalseValue();
+	Value dropped =
+		keepsPositive ? select.getFalseValue() : select.getTrueValue();
+	return (keepsPositive || keepsNegative) && isZero(dropped) &&
+			kept == compare->getOperand(0)
+		? kept
+		: nullptr;
+}
+
+static Value createRelu(OpBuilder &b, Location loc, Value source) {
+	Value zero = b.create<arith::ConstantOp>(
+		loc, b.getIntegerAttr(source.getType(), 0));
+	Value positive = b.create<arith::CmpIOp>(
+		loc, arith::CmpIPredicate::sgt, source, zero);
+	return b.create<arith::SelectOp>(loc, positive, source, zero);
+}
+
+/// Replaces `source` with its ReLU in every op that already reads it.
+static void insertReluAfter(Value source, PatternRewriter &rewriter) {
+	OpBuilder::InsertionGuard guard(rewriter);
+	rewriter.setInsertionPointAfterValue(source);
+	auto isOldUse = [&, users = SmallPtrSet<Operation *, 4>(
+						source.user_begin(), source.user_end())](OpOperand &use) {
+		return users.contains(use.getOwner());
+	};
+	Value relu = createRelu(rewriter, source.getLoc(), source);
+	rewriter.replaceUsesWithIf(source, relu, isOldUse);
+}
+
+/// Whether only the ReLU `relu` reads its source.
+static bool isOnlyReadByRelu(Value source, Value relu) {
+	auto select = relu.getDefiningOp<arith::SelectOp>();
+	Operation *compare =
+		select ? select.getCondition().getDefiningOp() : nullptr;
+	return llvm::all_of(source.getUsers(), [&](Operation *user) {
+		return user == relu.getDefiningOp() || user == compare;
+	});
+}
+
+/// Follows a block argument back to the scalar that the elementwise generic
+/// before it yields, when nothing else reads that generic.
+static Value followIntoProducer(Value scalar) {
+	auto arg = dyn_cast<BlockArgument>(scalar);
+	if (!arg)
+		return scalar;
+	auto generic = cast<linalg::GenericOp>(arg.getOwner()->getParentOp());
+	if (arg.getArgNumber() >= generic.getNumDpsInputs())
+		return scalar;
+	OpOperand *operand = generic.getDpsInputOperand(arg.getArgNumber());
+	auto producer = operand->get().getDefiningOp<linalg::GenericOp>();
+	if (!producer || !isElementwise(producer) || !operand->get().hasOneUse())
+		return scalar;
+	return producer.getBody()->getTerminator()->getOperand(0);
+}
+
+// max(i8, 0), however it is written.
+struct NormalizeInt8ReluPattern final : RewritePattern {
+	NormalizeInt8ReluPattern(MLIRContext *ctx)
+		: RewritePattern(MatchAnyOpTypeTag(), 1, ctx) {}
+
+	LogicalResult matchAndRewrite(
+		Operation *op, PatternRewriter &rewriter) const override {
+		if (!isa<arith::MaxSIOp, arith::SelectOp>(op) ||
+			!isElementwise(op->getParentOp()) ||
+			!op->getResult(0).getType().isInteger(8) ||
+			matchReluSource(op->getResult(0)))
+			return failure();
+		Value source = matchAnyReluSource(op->getResult(0));
+		if (!source)
+			return failure();
+		rewriter.replaceOp(op, createRelu(rewriter, op->getLoc(), source));
+		return success();
+	}
+};
+
+// clip(rounded, 0, high) is min(relu(clip(rounded, -128, 127)), high).
+struct SplitReluFromClipPattern final : OpRewritePattern<arith::FPToSIOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		arith::FPToSIOp quant, PatternRewriter &rewriter) const override {
+		auto high = quant.getIn().getDefiningOp<arith::MinimumFOp>();
+		auto low =
+			high ? high.getLhs().getDefiningOp<arith::MaximumFOp>() : nullptr;
+		if (!low || !isElementwise(quant->getParentOp()) ||
+			!quant.getType().isInteger(8) || !high->hasOneUse() ||
+			!low->hasOneUse() || getFloatConstant(low.getRhs()) != 0.0)
+			return failure();
+		auto add = low.getLhs().getDefiningOp<arith::AddFOp>();
+		std::optional<double> limit = getFloatConstant(high.getRhs());
+		if (!add || !add.getLhs().getDefiningOp<math::RoundEvenOp>() ||
+			getFloatConstant(add.getRhs()) != 0.0 || !limit || *limit < 0 ||
+			*limit > 127 || *limit != std::floor(*limit))
+			return failure();
+
+		Location loc = quant.getLoc();
+		auto constant = [&](double value) -> Value {
+			return rewriter.create<arith::ConstantOp>(
+				loc, rewriter.getFloatAttr(low.getType(), value));
+		};
+		rewriter.setInsertionPoint(quant);
+		Value wide = rewriter.create<arith::MaximumFOp>(
+			loc, low.getLhs(), constant(-128.0));
+		wide = rewriter.create<arith::MinimumFOp>(loc, wide, constant(127.0));
+		Value result = createRelu(rewriter, loc,
+			rewriter.create<arith::FPToSIOp>(loc, quant.getType(), wide));
+		if (*limit < 127)
+			result = rewriter.create<arith::MinSIOp>(loc, result,
+				rewriter.create<arith::ConstantOp>(
+					loc, rewriter.getI8IntegerAttr((int8_t)*limit)));
+		rewriter.replaceOp(quant, result);
+		return success();
+	}
+};
+
+// A positive scale commutes with ReLU, so requant(relu(i32)) is
+// relu(requant(i32)).
+struct SinkReluPastRequantPattern final : OpRewritePattern<arith::SIToFPOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		arith::SIToFPOp cast, PatternRewriter &rewriter) const override {
+		Value relu = cast.getIn();
+		Value source = matchAnyReluSource(relu);
+		if (!source || !relu.getType().isInteger(32) || !relu.hasOneUse() ||
+			!isElementwise(cast->getParentOp()))
+			return failure();
+		std::optional<Int8Requant> requant = matchInt8Requant(relu);
+		if (!requant || requant->scaleIn <= 0 || requant->scaleOut <= 0)
+			return failure();
+		insertReluAfter(requant->getResult(), rewriter);
+		rewriter.modifyOpInPlace(
+			cast, [&] { cast.getInMutable().assign(source); });
+		return success();
+	}
+};
+
+// relu(f32(i8) * scale) is f32(relu(i8)) * scale when the scale is positive.
+struct HoistReluAboveDequantPattern final : RewritePattern {
+	HoistReluAboveDequantPattern(MLIRContext *ctx)
+		: RewritePattern(MatchAnyOpTypeTag(), 1, ctx) {}
+
+	LogicalResult matchAndRewrite(
+		Operation *op, PatternRewriter &rewriter) const override {
+		if (!isa<arith::MaximumFOp, arith::MaxNumFOp, arith::SelectOp>(op) ||
+			!isElementwise(op->getParentOp()) ||
+			!op->getResult(0).getType().isF32())
+			return failure();
+		Value relu = op->getResult(0), source = matchAnyReluSource(relu);
+		if (!source || !isOnlyReadByRelu(source, relu))
+			return failure();
+		auto scaled = followIntoProducer(source).getDefiningOp<arith::MulFOp>();
+		std::optional<double> scale =
+			scaled ? getFloatConstant(scaled.getRhs()) : std::nullopt;
+		if (!scale || *scale <= 0)
+			return failure();
+		auto dequant =
+			followIntoProducer(scaled.getLhs()).getDefiningOp<arith::SIToFPOp>();
+		if (!dequant || !dequant.getIn().getType().isInteger(8) ||
+			!dequant->hasOneUse() ||
+			(source != scaled.getResult() && !scaled->hasOneUse()))
+			return failure();
+
+		{
+			OpBuilder::InsertionGuard guard(rewriter);
+			rewriter.setInsertionPoint(dequant);
+			Value positive =
+				createRelu(rewriter, dequant.getLoc(), dequant.getIn());
+			rewriter.modifyOpInPlace(
+				dequant, [&] { dequant.getInMutable().assign(positive); });
+		}
+		auto generic = cast<linalg::GenericOp>(op->getParentOp());
+		auto arg = dyn_cast<BlockArgument>(source);
+		bool isOnlyRelu = arg && relu.hasOneUse() &&
+			isa<linalg::YieldOp>(*relu.user_begin());
+		OpOperand *input =
+			isOnlyRelu ? generic.getDpsInputOperand(arg.getArgNumber()) : nullptr;
+		if (input && input->get().getType() == generic.getResult(0).getType() &&
+			generic.getMatchingIndexingMap(input) ==
+				generic.getMatchingIndexingMap(generic.getDpsInitOperand(0)))
+			rewriter.replaceOp(generic, input->get());
+		else
+			rewriter.replaceOp(op, source);
+		return success();
+	}
+};
+
+void populateReluNormalizationPatterns(RewritePatternSet &patterns) {
+	patterns.add<NormalizeInt8ReluPattern, SplitReluFromClipPattern,
+		SinkReluPastRequantPattern, HoistReluAboveDequantPattern>(
+		patterns.getContext());
+}
+
+FailureOr<Value> splitAfter(Value scalar, RewriterBase &rewriter) {
+	if (auto arg = dyn_cast<BlockArgument>(scalar)) {
+		auto reader = cast<linalg::GenericOp>(arg.getOwner()->getParentOp());
+		return reader.getDpsInputOperand(arg.getArgNumber())->get();
+	}
+	auto generic = cast<linalg::GenericOp>(scalar.getDefiningOp()->getParentOp());
+	OpOperand *init = generic.getDpsInitOperand(0);
+	Operation *yield = generic.getBody()->getTerminator();
+	if (yield->getOperand(0) == scalar)
+		return generic.getResult(0);
+	if (!isElementwise(generic) || !generic.getMatchingIndexingMap(init).isIdentity() ||
+		!generic.getMatchingBlockArgument(init).use_empty())
+		return failure();
+
+	SetVector<Operation *> rest;
+	SetVector<Value> inputs;
+	SmallVector<Value> pending(yield->getOperands());
+	while (!pending.empty()) {
+		Value value = pending.pop_back_val();
+		if (value == scalar)
+			continue;
+		if (auto arg = dyn_cast<BlockArgument>(value))
+			inputs.insert(arg);
+		else if (value.getParentBlock() == generic.getBody() &&
+			rest.insert(value.getDefiningOp()))
+			llvm::append_range(pending, value.getDefiningOp()->getOperands());
+	}
+
+	OpBuilder::InsertionGuard guard(rewriter);
+	rewriter.setInsertionPoint(generic);
+	Location loc = generic.getLoc();
+	auto type = cast<RankedTensorType>(generic.getResult(0).getType());
+	Value empty = rewriter.create<tensor::EmptyOp>(loc,
+		tensor::getMixedSizes(rewriter, loc, init->get()), scalar.getType());
+	auto head = rewriter.create<linalg::GenericOp>(loc, empty.getType(),
+		generic.getDpsInputs(), empty, generic.getIndexingMapsArray(),
+		generic.getIteratorTypesArray(),
+		[&](OpBuilder &b, Location l, ValueRange args) {
+			IRMapping map;
+			map.map(generic.getBody()->getArguments(), args);
+			for (Operation &op : generic.getBody()->without_terminator())
+				b.clone(op, map);
+			b.create<linalg::YieldOp>(l, map.lookup(scalar));
+		});
+
+	SmallVector<Value> operands = {head.getResult(0)};
+	SmallVector<AffineMap> maps = {
+		rewriter.getMultiDimIdentityMap(generic.getNumLoops())};
+	for (Value input : inputs) {
+		OpOperand *operand = generic.getDpsInputOperand(
+			cast<BlockArgument>(input).getArgNumber());
+		operands.push_back(operand->get());
+		maps.push_back(generic.getMatchingIndexingMap(operand));
+	}
+	maps.push_back(maps.front());
+	rewriter.replaceOpWithNewOp<linalg::GenericOp>(generic, type, operands,
+		init->get(), maps, generic.getIteratorTypesArray(),
+		[&](OpBuilder &b, Location l, ValueRange args) {
+			IRMapping map;
+			map.map(scalar, args[0]);
+			for (auto [i, input] : llvm::enumerate(inputs))
+				map.map(input, args[i + 1]);
+			for (Operation &op : generic.getBody()->without_terminator())
+				if (rest.contains(&op))
+					b.clone(op, map);
+			b.create<linalg::YieldOp>(l, map.lookup(yield->getOperand(0)));
+		});
+	return head.getResult(0);
 }
 
 } // namespace mlir::iree_compiler::Gemmini
