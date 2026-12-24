@@ -107,7 +107,7 @@ template <typename OpTy> static Operation *getOnlyUser(Value scalar) {
 	return isa<OpTy>(user) && user->getOperand(0) == scalar ? user : nullptr;
 }
 
-std::optional<Int8Requant> matchInt8Requant(Value value) {
+std::optional<Int8Requant> matchAnyInt8Requant(Value value) {
 	Int8Requant requant;
 	auto step = [&]<typename OpTy>(std::optional<double> *constant = nullptr) {
 		Operation *op = getOnlyUser<OpTy>(value);
@@ -131,11 +131,26 @@ std::optional<Int8Requant> matchInt8Requant(Value value) {
 		!step.operator()<arith::MinimumFOp>(&high) ||
 		!step.operator()<arith::FPToSIOp>())
 		return std::nullopt;
-	if (*scaleOut == 0.0 || *zeroPoint != 0.0 || *low != -128.0 ||
-		*high != 127.0 || !value.getType().isInteger(8))
+	if (*scaleOut == 0.0 || !value.getType().isInteger(8))
 		return std::nullopt;
+	requant.mul = cast<arith::MulFOp>(requant.ops[1]);
+	requant.div = dyn_cast<arith::DivFOp>(requant.ops[2]);
+	requant.min = cast<arith::MinimumFOp>(requant.ops.end()[-2]);
+	requant.max = cast<arith::MaximumFOp>(requant.ops.end()[-3]);
+	requant.add = cast<arith::AddFOp>(requant.ops.end()[-4]);
 	requant.scaleIn = *scaleIn;
 	requant.scaleOut = *scaleOut;
+	requant.zeroPoint = *zeroPoint;
+	requant.low = *low;
+	requant.high = *high;
+	return requant;
+}
+
+std::optional<Int8Requant> matchInt8Requant(Value value) {
+	std::optional<Int8Requant> requant = matchAnyInt8Requant(value);
+	if (!requant || requant->zeroPoint != 0.0 || requant->low != -128.0 ||
+		requant->high != 127.0)
+		return std::nullopt;
 	return requant;
 }
 

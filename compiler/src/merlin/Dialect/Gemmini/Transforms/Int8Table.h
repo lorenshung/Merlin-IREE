@@ -1,0 +1,49 @@
+#ifndef MERLIN_DIALECT_GEMMINI_TRANSFORMS_INT8TABLE_H_
+#define MERLIN_DIALECT_GEMMINI_TRANSFORMS_INT8TABLE_H_
+
+#include "llvm/ADT/SetVector.h"
+#include "mlir/IR/Operation.h"
+#include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/Value.h"
+
+namespace mlir::iree_compiler::Gemmini {
+
+/// A scalar computed from i8 values and constants only.
+struct Int8Function {
+	Value result;
+	llvm::SmallSetVector<Value, 2> inputs;
+	/// Every op between the inputs and the result, except constants.
+	llvm::SmallSetVector<Operation *, 8> ops;
+
+	/// Evaluates the function for every combination of inputs. The last input is
+	/// the low byte of the index. Fails on an op it cannot reproduce exactly.
+	FailureOr<SmallVector<int8_t>> tabulate() const;
+};
+
+/// Finds the i8 values that `result` is computed from. With `throughProducers`
+/// it also looks into the elementwise generics that only feed this one.
+std::optional<Int8Function> matchInt8Function(
+	Value result, bool throughProducers);
+
+/// A constant tensor of 256 entries, and the entry for the i8 scalar `x`.
+Value createInt8Table(OpBuilder &b, Location loc, ArrayRef<int8_t> entries);
+Value lookUpInt8(OpBuilder &b, Location loc, Value table, Value x);
+
+/// One pass through Gemmini's accumulator. It loads x as
+/// v = clip(round(x * loadScale)) and stores clip(round(v * storeScale)), then
+/// applies the ReLU. Both clips are to [-128, 127].
+struct ScaledCopy {
+	float loadScale, storeScale;
+	bool relu;
+};
+
+/// Finds a pass that gives `table[uint8(x)]` for all 256 values of x.
+std::optional<ScaledCopy> fitScaledCopy(ArrayRef<int8_t> table);
+
+/// Replaces int8 elementwise steps on tensors with one pass through Gemmini's
+/// accumulator, or else with a 256-entry table.
+void populateInt8TablePatterns(RewritePatternSet &patterns);
+
+} // namespace mlir::iree_compiler::Gemmini
+
+#endif // MERLIN_DIALECT_GEMMINI_TRANSFORMS_INT8TABLE_H_

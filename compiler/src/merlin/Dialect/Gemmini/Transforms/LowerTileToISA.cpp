@@ -30,6 +30,7 @@
 #include <cmath>
 #include <functional>
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/Int8Table.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiOps.h"
@@ -70,80 +71,6 @@ struct FoldIdentityRequant final : OpRewritePattern<arith::FPToSIOp> {
 	}
 };
 
-// Collects the i8 values that `value` is computed from. Returns false if it also
-// depends on anything else that is not a constant.
-static bool collectInt8Leaves(
-	Value value, Block *body, llvm::SmallSetVector<Value, 2> &leaves) {
-	Operation *def = value.getDefiningOp();
-	bool isInt8 = value.getType().isSignlessInteger(8);
-	if (!def || def->getBlock() != body) {
-		if (matchPattern(value, m_Constant()))
-			return true;
-		if (!isInt8 || value.getParentBlock() != body)
-			return false;
-		leaves.insert(value);
-		return true;
-	}
-	llvm::SmallSetVector<Value, 2> inner = leaves;
-	if (llvm::all_of(def->getOperands(),
-			[&](Value v) { return collectInt8Leaves(v, body, inner); })) {
-		leaves = std::move(inner);
-		return true;
-	}
-	if (isInt8)
-		leaves.insert(value);
-	return isInt8;
-}
-
-static std::optional<float> evaluateScalar(
-	Value value, llvm::SmallDenseMap<Value, float> &known) {
-	if (auto it = known.find(value); it != known.end())
-		return it->second;
-	Attribute constant;
-	std::optional<float> result;
-	if (matchPattern(value, m_Constant(&constant))) {
-		if (auto f = dyn_cast<FloatAttr>(constant); f && f.getType().isF32())
-			result = f.getValue().convertToFloat();
-		else if (auto i = dyn_cast<IntegerAttr>(constant))
-			result = static_cast<float>(i.getInt());
-	} else if (Operation *op = value.getDefiningOp()) {
-		SmallVector<float, 3> in;
-		for (Value operand : op->getOperands()) {
-			std::optional<float> v = evaluateScalar(operand, known);
-			if (!v)
-				return std::nullopt;
-			in.push_back(*v);
-		}
-		bool toF32 = value.getType().isF32();
-		if (isa<arith::SIToFPOp>(op) && toF32)
-			result = in[0];
-		else if (isa<arith::MulFOp>(op) && toF32)
-			result = in[0] * in[1];
-		else if (isa<arith::DivFOp>(op) && toF32)
-			result = in[0] / in[1];
-		else if (isa<arith::AddFOp>(op) && toF32)
-			result = in[0] + in[1];
-		else if (isa<arith::MaximumFOp>(op) && toF32)
-			result = std::max(in[0], in[1]);
-		else if (isa<arith::MinimumFOp>(op) && toF32)
-			result = std::min(in[0], in[1]);
-		else if (isa<math::RoundEvenOp>(op) && toF32)
-			result = std::nearbyintf(in[0]);
-		else if (isa<arith::FPToSIOp>(op) && value.getType().isInteger(8) &&
-			in[0] >= -128.0f && in[0] < 128.0f)
-			result = std::trunc(in[0]);
-		else if (auto cmp = dyn_cast<arith::CmpIOp>(op);
-				 cmp && cmp.getPredicate() == arith::CmpIPredicate::sgt)
-			result = in[0] > in[1] ? 1.0f : 0.0f;
-		else if (isa<arith::SelectOp>(op))
-			result = in[0] != 0.0f ? in[1] : in[2];
-	}
-	if (!result || !std::isfinite(*result))
-		return std::nullopt;
-	known[value] = *result;
-	return result;
-}
-
 struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
 
@@ -155,12 +82,9 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 			!outType.hasStaticShape() || !outType.getElementType().isInteger(8))
 			return failure();
 		Block *body = op.getBody();
-		Value yielded = body->getTerminator()->getOperand(0);
-		if (!yielded.getDefiningOp())
-			return failure();
-		llvm::SmallSetVector<Value, 2> leaves;
-		if (!collectInt8Leaves(yielded, body, leaves) || leaves.empty() ||
-			leaves.size() > 2 || leaves.contains(yielded))
+		std::optional<Int8Function> function = matchInt8Function(
+			body->getTerminator()->getOperand(0), /*throughProducers=*/false);
+		if (!function || function->inputs.size() > 2 || matchInt8Sum(op))
 			return failure();
 		auto module = op->getParentOfType<ModuleOp>();
 		if (!llvm::hasSingleElement(module.getOps<FunctionOpInterface>()))
@@ -168,28 +92,19 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 		// Rocket divides floats slowly, so only a body that divides gets a table.
 		bool isSlow = llvm::any_of(
 			*body, [](Operation &o) { return isa<arith::DivFOp>(o); });
-		int64_t entries = leaves.size() == 1 ? 256 : 65536;
+		int64_t entries = 1 << (8 * function->inputs.size());
 		if (outType.getNumElements() < entries || !isSlow)
 			return failure();
-
-		SmallVector<int8_t> table(entries);
-		for (int64_t i = 0; i < entries; ++i) {
-			llvm::SmallDenseMap<Value, float> known;
-			known[leaves.back()] = static_cast<int8_t>(i & 255);
-			if (leaves.size() == 2)
-				known[leaves[0]] = static_cast<int8_t>(i >> 8);
-			std::optional<float> result = evaluateScalar(yielded, known);
-			if (!result)
-				return failure();
-			table[i] = static_cast<int8_t>(*result);
-		}
+		FailureOr<SmallVector<int8_t>> table = function->tabulate();
+		if (failed(table))
+			return failure();
 
 		SymbolTable symbols(module);
 		Location loc = op.getLoc();
 		auto tableType = MemRefType::get({entries}, rewriter.getI8Type());
 		auto data = DenseElementsAttr::get(
 			RankedTensorType::get({entries}, rewriter.getI8Type()),
-			ArrayRef<int8_t>(table));
+			ArrayRef<int8_t>(*table));
 		OpBuilder moduleBuilder(module.getContext());
 		auto global = moduleBuilder.create<memref::GlobalOp>(loc,
 			"int8_epilogue_table", moduleBuilder.getStringAttr("private"),
@@ -201,9 +116,9 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 			loc, tableType, global.getSymName());
 		rewriter.setInsertionPoint(body->getTerminator());
 		Value index;
-		for (Value leaf : leaves) {
+		for (Value input : function->inputs) {
 			Value byte = rewriter.create<arith::IndexCastUIOp>(
-				loc, rewriter.getIndexType(), leaf);
+				loc, rewriter.getIndexType(), input);
 			if (index) {
 				Value scale = rewriter.create<arith::ConstantIndexOp>(loc, 256);
 				index = rewriter.create<arith::AddIOp>(loc,
@@ -2078,7 +1993,9 @@ struct LowerBufferizedLinalgConvToTileConv final
 			}
 			return failure();
 		}
-		if (!tail)
+		IntegerAttr start;
+		if (!tail || !preFill ||
+			!matchPattern(preFill.getInputs()[0], m_Constant(&start)))
 			return failure();
 
 		// The tail must take conv_i32 and an optional bias_i32, and write i8.
@@ -2178,14 +2095,25 @@ struct LowerBufferizedLinalgConvToTileConv final
 			tileConvOut = expandToNHWC(tail.getDpsInits()[0]);
 		}
 
-		// Bias plumbing. TileConvOp expects a memref bias (rank-1 F).
-		if (!hasBias) {
-			bias = rewriter.create<memref::AllocaOp>(loc,
+		// TileConvOp takes a memref bias, which has to include the constant that the
+		// accumulator starts at.
+		if (!hasBias || !start.getValue().isZero()) {
+			Value sum = rewriter.create<memref::AllocaOp>(loc,
 				MemRefType::get(
 					{outTy.getDimSize(2)}, rewriter.getI32Type()));
-			Value zero = rewriter.create<arith::ConstantOp>(
-				loc, rewriter.getI32IntegerAttr(0));
-			rewriter.create<linalg::FillOp>(loc, zero, bias);
+			Value constant = rewriter.create<arith::ConstantOp>(loc, start);
+			if (hasBias) {
+				AffineMap map = rewriter.getMultiDimIdentityMap(1);
+				rewriter.create<linalg::GenericOp>(loc, bias, sum,
+					ArrayRef<AffineMap>{map, map}, utils::IteratorType::parallel,
+					[&](OpBuilder &b, Location l, ValueRange args) {
+						Value v = b.create<arith::AddIOp>(l, args[0], constant);
+						b.create<linalg::YieldOp>(l, v);
+					});
+			} else {
+				rewriter.create<linalg::FillOp>(loc, constant, sum);
+			}
+			bias = sum;
 		}
 
 		// Emit the tile_conv. Out dims pulled from the output type; kernel
@@ -2239,8 +2167,7 @@ struct LowerBufferizedLinalgConvToTileConv final
 		}
 		// Erase the tail (replaced) and the conv body.
 		rewriter.eraseOp(tail);
-		if (preFill)
-			rewriter.eraseOp(preFill);
+		rewriter.eraseOp(preFill);
 		rewriter.eraseOp(op);
 		return success();
 	}

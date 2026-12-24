@@ -21,6 +21,8 @@ iree_lit_test_suite(
   "fuse-matmul-rescale.mlir"
   "preprocess-pool-qdq-cancel.mlir"
   "preprocess-conv-store.mlir"
+  "preprocess-conv-zero-point.mlir"
+  "preprocess-int8-table.mlir"
   "legalize-for-llvm-export.mlir"
   "lower-gemmini-to-iree.mlir"
   "lower-intr-to-mmio.mlir"
