@@ -1,26 +1,32 @@
-// RUN: iree-opt %s --iree-plugin=gemmini --pass-pipeline='builtin.module(func.func(convert-arith-to-llvm,convert-func-to-llvm))' \
-// RUN: | mlir-translate --mlir-to-llvmir | FileCheck %s
+// RUN: rm -rf %t
+// RUN: iree-opt %s --iree-plugin=gemmini -o /dev/null \
+// RUN:   --pass-pipeline='builtin.module(hal.executable(iree-hal-serialize-target-executables{target=llvm-cpu dump-intermediates-path=%t}))'
+// RUN: FileCheck %s < %t/module_gemmini_riscv.codegen.ll
 
 // Drive the gemmini.intr.* -> llvm.intr.riscv.* translation via the
-// auto-generated GemminiConversions.inc. The Gemmini dialect translation
-// interface is registered in the Gemmini compiler plugin so iree-opt
-// sees the dialect, and the registration extension also wires it into
-// mlir-translate's dialect registry.
+// auto-generated GemminiConversions.inc. The Gemmini compiler plugin registers
+// the translation, and llvm-cpu serialization dumps the LLVM IR it produces.
 
-llvm.func @flush_intrinsic(%rs1: i64, %rs2: i64) {
-  // CHECK: call void @llvm.riscv.flush(i64
-  gemmini.intr.flush %rs1, %rs2 : (i64, i64) -> ()
-  llvm.return
-}
+hal.executable @gemmini {
+  hal.executable.variant @riscv target(<"llvm-cpu", "embedded-elf-riscv_64", {cpu = "generic", target_triple = "riscv64-unknown-unknown-eabi-elf"}>) {
+    builtin.module {
+      llvm.func @flush_intrinsic(%rs1: i64, %rs2: i64) {
+        // CHECK: call void @llvm.riscv.flush(i64
+        gemmini.intr.flush %rs1, %rs2
+        llvm.return
+      }
 
-llvm.func @mvin_intrinsic(%rs1: i64, %rs2: i64) {
-  // CHECK: call void @llvm.riscv.mvin(i64
-  gemmini.intr.mvin %rs1, %rs2 : (i64, i64) -> ()
-  llvm.return
-}
+      llvm.func @mvin_intrinsic(%rs1: i64, %rs2: i64) {
+        // CHECK: call void @llvm.riscv.mvin(i64
+        gemmini.intr.mvin %rs1, %rs2
+        llvm.return
+      }
 
-llvm.func @config_ex_intrinsic(%rs1: i64, %rs2: i64) {
-  // CHECK: call void @llvm.riscv.config(i64
-  gemmini.intr.config %rs1, %rs2 : (i64, i64) -> ()
-  llvm.return
+      llvm.func @config_ex_intrinsic(%rs1: i64, %rs2: i64) {
+        // CHECK: call void @llvm.riscv.config(i64
+        gemmini.intr.config %rs1, %rs2
+        llvm.return
+      }
+    }
+  }
 }
