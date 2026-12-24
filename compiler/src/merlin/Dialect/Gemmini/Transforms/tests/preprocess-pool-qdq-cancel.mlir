@@ -159,8 +159,6 @@ func.func @pool_chain_scale_mismatch(%arg0: tensor<56x56x32xi8>) -> tensor<32x27
 
 // -----
 
-// ResNet's pool is padded with -inf between the dequant and the transpose. The
-// requantization clamps -inf to -128, so padding the i8 tensor with -128 is exact.
 // CHECK-LABEL: func.func @padded_pool
 // CHECK: %[[LOW:.+]] = arith.constant -128 : i8
 // CHECK: tensor.pad %arg0 low[1, 1, 0] high[1, 1, 0]
@@ -187,13 +185,11 @@ func.func @padded_pool(%arg0: tensor<54x54x32xi8>) -> tensor<32x27x27xi8> {
   ^bb0(%i: index, %j: index, %k: index):
     tensor.yield %cst : f32
   } : tensor<54x54x32xf32> to tensor<56x56x32xf32>
-  // HWC -> CHW transpose: out[d0,d1,d2] = in[d1,d2,d0]
   %chw_val = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2) -> (d1, d2, d0)>, affine_map<(d0, d1, d2) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel"]} ins(%padded : tensor<56x56x32xf32>) outs(%chw_init : tensor<32x56x56xf32>) {
   ^bb0(%in: f32, %out: f32):
     linalg.yield %in : f32
   } -> tensor<32x56x56xf32>
   %6 = linalg.fill ins(%cst : f32) outs(%2 : tensor<32x27x27xf32>) -> tensor<32x27x27xf32>
-  // Pool reads CHW input with window stride 2.
   %7 = linalg.generic {indexing_maps = [affine_map<(d0, d1, d2, d3, d4) -> (d0, d1 * 2 + d3, d2 * 2 + d4)>, affine_map<(d0, d1, d2, d3, d4) -> (d3, d4)>, affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2)>], iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction"]} ins(%chw_val, %3 : tensor<32x56x56xf32>, tensor<3x3xf32>) outs(%6 : tensor<32x27x27xf32>) {
   ^bb0(%in: f32, %in_4: f32, %out: f32):
     %9 = arith.maximumf %out, %in : f32

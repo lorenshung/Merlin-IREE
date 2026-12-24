@@ -1,6 +1,5 @@
 // RUN: iree-opt %s --iree-plugin=gemmini --pass-pipeline='builtin.module(func.func(gemmini-preprocess))' | FileCheck %s
 
-// A strided 1x1 convolution becomes a sampling copy and a matmul over pixels.
 // CHECK-LABEL: func.func @strided_pointwise
 // CHECK: linalg.generic
 // CHECK-NOT: arith.muli

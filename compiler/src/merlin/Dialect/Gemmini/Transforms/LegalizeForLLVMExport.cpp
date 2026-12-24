@@ -45,6 +45,7 @@
 
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiDialect.h"
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiOps.h"
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Transforms.h"
 #include "iree/compiler/Dialect/HAL/IR/HALOps.h"
@@ -2368,35 +2369,6 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 };
 
 class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
-	// Pixels from one output row to the next. Larger than the output width when
-	// the convolution writes into a slice of a padded buffer.
-	static FailureOr<int64_t> getOutputRowPitch(MemRefType type) {
-		SmallVector<int64_t> strides;
-		int64_t offset;
-		if (type.getRank() != 4 || type.getDimSize(0) != 1 ||
-			failed(type.getStridesAndOffset(strides, offset)) ||
-			strides[3] != 1 || strides[2] != type.getDimSize(3) ||
-			ShapedType::isDynamic(strides[1]) || strides[1] % strides[2] != 0)
-			return failure();
-		return strides[1] / strides[2];
-	}
-
-	// True when elements are packed in row-major order from the offset on.
-	static bool isPacked(MemRefType type) {
-		SmallVector<int64_t> strides;
-		int64_t offset;
-		if (!type.hasStaticShape() ||
-			failed(type.getStridesAndOffset(strides, offset)))
-			return false;
-		int64_t expected = 1;
-		for (int64_t i = type.getRank() - 1; i >= 0; --i) {
-			if (type.getDimSize(i) != 1 && strides[i] != expected)
-				return false;
-			expected *= type.getDimSize(i);
-		}
-		return true;
-	}
-
 	void gemminiLoopConvWs(int batchSize, int inDim, int inChannels,
 		int outChannels, int outDim, int poolOutDim, int stride, int padding,
 		int kernelDim, int kernelDilation, int poolSize, int poolStride,
@@ -2417,7 +2389,7 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 		// The hardware reads out_col_dim only to step the output address by row.
 		uint64_t outPitch = outDim;
 		if (noPool)
-			outPitch = *getOutputRowPitch(
+			outPitch = *getOutputRowPitchInPixels(
 				cast<MemRefType>(tileConvOp.getOutput().getType()));
 		uint64_t rs2 = (uint64_t)padding << 56 | (uint64_t)stride << 48 |
 			outPitch << 32 | (uint64_t)poolOutDim << 16 | (uint64_t)outDim;
@@ -3024,7 +2996,7 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 			inColDim + (inputDilation - 1) * (inColDim - 1);
 
 		int porowEnd = poolOutRowDim;
-		const int64_t outputRowPitch = *getOutputRowPitch(
+		const int64_t outputRowPitch = *getOutputRowPitchInPixels(
 			cast<MemRefType>(tileConvOp.getOutput().getType()));
 
 		for (int b = 0; b < batchSize; b += batches) {
@@ -3371,12 +3343,11 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 		Location loc = tileConvOp.getLoc();
 		IntegerType i64Type = rewriter.getI64Type();
 		auto outputType = cast<MemRefType>(output.getType());
-		auto outputPitch = getOutputRowPitch(outputType);
+		auto outputPitch = getOutputRowPitchInPixels(outputType);
 		if (failed(outputPitch) || !isPacked(inputType) || !isPacked(biasType) ||
 			!isPacked(cast<MemRefType>(weights.getType())))
 			return tileConvOp.emitOpError(
 				"requires packed operands and a static output row pitch");
-		// Only the hardware loop takes a row pitch.
 		if (*outputPitch != outColDim &&
 			(poolSize != 0 || inRowDim != inColDim || outRowDim != outColDim))
 			return tileConvOp.emitOpError(
@@ -3578,10 +3549,6 @@ void mlir::configureGemminiLegalizeForExportTarget(
 		ConfigNormOp>();
 }
 
-//===----------------------------------------------------------------------===//
-// Elementwise i8 sums through the accumulator.
-//===----------------------------------------------------------------------===//
-
 namespace mlir::iree_compiler::Gemmini {
 
 static llvm::cl::opt<bool> clRoundResidualOperands(
@@ -3593,13 +3560,13 @@ static llvm::cl::opt<bool> clRoundResidualOperands(
 
 namespace {
 
-// sum(coeffs[i] * operand[i]) + constant, then rounded and clamped to [lo, hi].
 struct LinearValue {
 	SmallVector<double> coeffs;
 	double constant = 0;
 	double lo = -INFINITY, hi = INFINITY;
-	int64_t inexactOps = 0; // Float ops whose rounding Gemmini does not mirror.
-	bool scaled = false;	// Went through one f32 multiply.
+	// Float roundings that a single scaled load would not repeat.
+	int64_t extraRoundings = 0;
+	bool scaled = false;
 	bool rounded = false;
 
 	bool isConstant() const {
@@ -3624,14 +3591,14 @@ static std::optional<LinearValue> combine(
 	for (auto [x, y] : llvm::zip_equal(r.coeffs, b.coeffs))
 		x += sign * y;
 	r.constant += sign * b.constant;
-	r.inexactOps += b.inexactOps + (a.scaled || b.scaled);
+	r.extraRoundings += b.extraRoundings + (a.scaled || b.scaled);
 	r.scaled |= b.scaled;
 	return r;
 }
 
 static std::optional<LinearValue> clampValue(
 	const LinearValue &a, const LinearValue &bound, bool isMax) {
-	bool settled = a.rounded || (!a.scaled && !a.inexactOps);
+	bool settled = a.rounded || (!a.scaled && !a.extraRoundings);
 	if (!bound.isConstant() || !settled)
 		return std::nullopt;
 	LinearValue r = a;
@@ -3709,7 +3676,7 @@ static std::optional<LinearValue> evaluate(
 		r.constant *= k;
 		if (isFloat) {
 			bool mirrored = !divide || static_cast<float>(k) == k;
-			r.inexactOps += r.scaled || !mirrored;
+			r.extraRoundings += r.scaled || !mirrored;
 			r.scaled = true;
 		}
 		return r;
@@ -3719,7 +3686,6 @@ static std::optional<LinearValue> evaluate(
 
 } // namespace
 
-// Constants defined outside the body are read on demand.
 static std::optional<LinearValue> getOrEvaluate(
 	Value value, const DenseMap<Value, LinearValue> &values, unsigned numOperands) {
 	auto it = values.find(value);
@@ -3762,7 +3728,6 @@ std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op) {
 		}
 		std::optional<LinearValue> result;
 		if (auto select = dyn_cast<arith::SelectOp>(inner)) {
-			// a > b ? a : b
 			auto cmp = greater.lookup(select.getCondition());
 			if (!cmp || cmp.getLhs() != select.getTrueValue() ||
 				cmp.getRhs() != select.getFalseValue())
@@ -3816,10 +3781,10 @@ std::optional<Int8Sum> matchInt8Sum(linalg::GenericOp op) {
 	for (auto [i, c] : llvm::enumerate(total->coeffs))
 		if (c != 0)
 			used.push_back(i);
-	bool integral = !total->inexactOps && isInteger(total->constant) &&
+	bool integral = !total->extraRoundings && isInteger(total->constant) &&
 		llvm::all_of(total->coeffs, isInteger);
 	double single = total->coeffs[used.front()];
-	if (used.size() == 1 && !plan.widen && !total->inexactOps &&
+	if (used.size() == 1 && !plan.widen && !total->extraRoundings &&
 		total->constant == 0 && (integral || total->rounded)) {
 		// Saturating the scaled load and then the store clamps to the same i8.
 		plan.loads.push_back({used.front(), static_cast<float>(single)});
@@ -3870,8 +3835,6 @@ bool isStandaloneInt8Sum(linalg::GenericOp op) {
 
 namespace {
 
-// Runs `body(offset, size)` over [0, total) in steps of `step`, with one static
-// size for the loop and another for the remainder.
 static void forEachChunk(OpBuilder &b, Location loc, int64_t total, int64_t step,
 	function_ref<void(OpBuilder &, Value, int64_t)> body) {
 	auto index = [&](int64_t v) {
@@ -3896,8 +3859,9 @@ struct Int8SumEmitter {
 	int64_t dim, addrLen, accRows;
 
 	struct Buffer {
-		Value address; // i64
-		SmallVector<int64_t> strides; // Elements, one per loop.
+		Value memref;
+		Value address;
+		SmallVector<int64_t> strides;
 		int64_t rowStride = 0;
 		int64_t bytes = 1;
 	};
@@ -3922,12 +3886,12 @@ struct Int8SumEmitter {
 	uint64_t local(uint64_t rows, uint64_t cols, uint32_t address) {
 		return rows << (addrLen + 16) | cols << addrLen | address;
 	}
+	// `buffers` holds one entry per load, then the output.
 	void configure(OpBuilder &b, ArrayRef<Buffer> buffers);
 	void emitPanel(
 		OpBuilder &b, ArrayRef<Buffer> buffers, int64_t rows, int64_t cols);
 };
 
-// `buffers` holds one entry per load, then the output.
 void Int8SumEmitter::configure(OpBuilder &b, ArrayRef<Buffer> buffers) {
 	const Buffer &out = buffers.back();
 	b.create<ConfigIntrOp>(loc,
@@ -4044,7 +4008,7 @@ LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
 		}
 		if (shape.back() != 1 && buffer.strides.back() != 1)
 			return failure();
-		buffer.address = memref;
+		buffer.memref = memref;
 		buffers.push_back(buffer);
 		return success();
 	};
@@ -4058,9 +4022,9 @@ LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
 		return failure();
 
 	for (auto [i, buffer] : llvm::enumerate(buffers)) {
-		if (!buffer.address) {
+		if (!buffer.memref) {
 			auto type = MemRefType::get({blocks() * dim}, b.getI8Type());
-			buffer.address = b.create<memref::AllocaOp>(loc, type);
+			buffer.memref = b.create<memref::AllocaOp>(loc, type);
 			Value fill = b.create<arith::ConstantOp>(
 				loc, b.getI8IntegerAttr(static_cast<int8_t>(plan.constant)));
 			auto index = [&](int64_t v) {
@@ -4070,15 +4034,14 @@ LogicalResult Int8SumEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
 				loc, index(0), index(type.getDimSize(0)), index(1));
 			OpBuilder inner = OpBuilder::atBlockTerminator(loop.getBody());
 			inner.create<memref::StoreOp>(
-				loc, fill, buffer.address, loop.getInductionVar());
+				loc, fill, buffer.memref, loop.getInductionVar());
 		}
 		// The DMA does not mask bit 63, which the pointer lowering can set.
 		buffer.address = b.create<arith::AndIOp>(loc,
-			getElementAddress(buffer.address, loc, b),
+			getElementAddress(buffer.memref, loc, b),
 			constant(b, 0x7FFFFFFFFFFFFFFFULL));
 	}
 
-	// Merge trailing loops that are contiguous in every buffer.
 	int64_t cols = shape.pop_back_val();
 	auto contiguous = [&](const Buffer &buffer) {
 		return buffer.strides.empty() ||

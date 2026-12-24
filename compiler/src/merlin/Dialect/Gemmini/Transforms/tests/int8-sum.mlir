@@ -3,7 +3,6 @@
 
 #id = affine_map<(d0) -> (d0)>
 
-// Four 64-element rows make one panel, loaded once per operand and stored once.
 // CHECK-LABEL: func.func @add
 //   CHECK-NOT:   linalg.generic
 //       CHECK:   llvm.inline_asm{{.*}}"fence"

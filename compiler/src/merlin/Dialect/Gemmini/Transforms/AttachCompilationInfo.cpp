@@ -29,6 +29,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
 #include "iree/compiler/Codegen/Dialect/CPU/IR/IREECPUDialect.h"
@@ -244,6 +245,8 @@ namespace {
 // successfully. The IREE dispatch distributor splits the matmul across
 // output workgroups. Divisor tiles also bound N and avoid partial tiles;
 // the reduction dimension remains whole.
+static constexpr int64_t kNoWorkgroupTiles = 0;
+
 static IREE::Codegen::CompilationInfoAttr buildCompilationInfo(
 	MLIRContext *ctx, StringRef pipelineString, int64_t dim,
     int64_t nTile = 0) {
@@ -352,7 +355,7 @@ struct GemminiAttachCompilationInfoPass final
 				if (isStandaloneInt8Sum(generic)) {
 					setCompilationInfo(op,
 						buildCompilationInfo(
-							&getContext(), pipelineString, /*dim=*/0));
+							&getContext(), pipelineString, kNoWorkgroupTiles));
 					return;
 				}
 				// Matmul-shaped generic (M×K · K×N).
@@ -375,11 +378,9 @@ struct GemminiAttachCompilationInfoPass final
 					generic.getNumDpsInits() == 1 &&
 					hasGemminiConvElementTypes(generic.getDpsInputs()[0],
 						generic.getDpsInputs()[1], generic.getDpsInits()[0])) {
-					// The lowering tiles the whole convolution for the
-					// scratchpad and stores i8, so it needs no workgroup tiles.
 					setCompilationInfo(op,
 						buildCompilationInfo(
-							&getContext(), pipelineString, /*dim=*/0));
+							&getContext(), pipelineString, kNoWorkgroupTiles));
 					return;
 				}
 				// Opt#G — yolov8n matmul_like_* 4D-QDQ form (img2col'd
@@ -398,40 +399,15 @@ struct GemminiAttachCompilationInfoPass final
 	bool enableFP8Matmul = false;
 };
 
-static bool isF32Constant(Value value, double expected) {
-	FloatAttr attr;
-	return matchPattern(value, m_Constant(&attr)) &&
-		attr.getValueAsDouble() == expected;
-}
-
-// Matches the symmetric i32 -> i8 requantization that LowerTileToISA folds into
-// Gemmini's scaled store, rooted at `acc`. The eight ops must be contiguous.
 static bool startsWithFoldableRequant(Value acc) {
-	if (!acc.hasOneUse())
+	std::optional<Int8Requant> requant = matchInt8Requant(acc);
+	if (!requant)
 		return false;
-	auto cast = dyn_cast<arith::SIToFPOp>(*acc.user_begin());
-	if (!cast)
-		return false;
-	SmallVector<Operation *> ops{cast};
-	while (ops.size() < 8) {
-		Operation *next = ops.back()->getNextNode();
-		if (!next || next->getNumOperands() == 0 ||
-			next->getOperand(0) != ops.back()->getResult(0) ||
-			!ops.back()->getResult(0).hasOneUse())
-			return false;
-		ops.push_back(next);
-	}
-	return isa<arith::MulFOp>(ops[1]) && isa<arith::DivFOp>(ops[2]) &&
-		matchPattern(ops[1]->getOperand(1), m_Constant()) &&
-		matchPattern(ops[2]->getOperand(1), m_Constant()) &&
-		isa<math::RoundEvenOp>(ops[3]) && isa<arith::AddFOp>(ops[4]) &&
-		isF32Constant(ops[4]->getOperand(1), 0.0) &&
-		isa<arith::MaximumFOp>(ops[5]) &&
-		isF32Constant(ops[5]->getOperand(1), -128.0) &&
-		isa<arith::MinimumFOp>(ops[6]) &&
-		isF32Constant(ops[6]->getOperand(1), 127.0) &&
-		isa<arith::FPToSIOp>(ops[7]) &&
-		ops[7]->getResult(0).getType().isInteger(8);
+	ArrayRef<Operation *> ops = requant->ops;
+	return llvm::all_of(llvm::zip(ops.drop_back(), ops.drop_front()),
+		[](auto pair) {
+			return std::get<0>(pair)->getNextNode() == std::get<1>(pair);
+		});
 }
 
 static bool isReadOnlyDispatchInput(Value value) {
@@ -444,10 +420,7 @@ static bool isReadOnlyDispatchInput(Value value) {
 	return type && type.getAccess() == IREE::TensorExt::TensorAccess::ReadOnly;
 }
 
-// True when no consumer of the matmul needs an i32 or i8 temporary the size of
-// the workgroup: either the accumulator is the dispatch result, or its requant
-// folds into the store and any remaining epilogue can run in the result buffer.
-static bool needsNoStackTemporary(linalg::MatmulOp matmul) {
+static bool writesDirectlyToOutput(linalg::MatmulOp matmul) {
 	Value acc = matmul->getResult(0);
 	for (bool sawBias = false;;) {
 		if (llvm::none_of(acc.getUsers(), llvm::IsaPred<linalg::LinalgOp>))
@@ -486,8 +459,7 @@ static bool needsNoStackTemporary(linalg::MatmulOp matmul) {
 	}
 }
 
-// IREE fuses `acc + bias` into the epilogue of a matmul. The store folds in
-// LowerTileToISA expect the bias add as its own i32 op, so peel it back off.
+// IREE fuses `acc + bias` into the epilogue of a matmul.
 static void splitBiasAddFromEpilogue(linalg::MatmulOp matmul) {
 	Value acc = matmul->getResult(0);
 	if (!acc.hasOneUse())
@@ -583,7 +555,7 @@ struct GemminiSelectWorkgroupTilePass final
 			return;
 		splitBiasAddFromEpilogue(op);
 		SmallVector<int64_t> tile{0, 0, 0};
-		if (!needsNoStackTemporary(op))
+		if (!writesDirectlyToOutput(op))
 			tile = {largestDivisorUpTo(bounds[0], maxTile),
 				largestDivisorUpTo(bounds[1], maxTile), 0};
 		MLIRContext *ctx = &getContext();

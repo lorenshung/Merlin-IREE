@@ -1,3 +1,5 @@
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/Common/MathTransform.cpp b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/Common/MathTransform.cpp
+index 532730a..5819f4f 100644
 --- a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/Common/MathTransform.cpp
 +++ b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/Common/MathTransform.cpp
 @@ -6,6 +6,7 @@
@@ -8,7 +10,7 @@
  #include "mlir/Dialect/Arith/IR/Arith.h"
  #include "mlir/Dialect/Math/Transforms/Approximation.h"
  #include "mlir/Dialect/Math/Transforms/Passes.h"
-@@ -63,6 +64,13 @@
+@@ -63,6 +64,13 @@ static bool predicateRewrite(StringRef name,
      // something that we can really prevent. Avoiding this rewrite helps a bit.
      return false;
    }
@@ -22,19 +24,20 @@
    // Currently enable all non-approximative rewrites.
    return true;
  }
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/KernelDispatch.cpp b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/KernelDispatch.cpp
+index 699c177..fb42c4a 100644
 --- a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/KernelDispatch.cpp
 +++ b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/KernelDispatch.cpp
-@@ -1505,6 +1505,25 @@
+@@ -1505,6 +1505,24 @@ getDefaultMatmulVectorSizes(linalg::LinalgOp op, int64_t vectorSize,
    }
  
    if (targetAttr && isRISCV(targetAttr.getConfiguration())) {
 +    // Without vectors, the 16 accumulators of a 4x4 tile and their operands fit
-+    // in the 32 scalar FP registers. A larger tile spills every accumulator.
++    // in the 32 scalar FP registers.
 +    auto outType = cast<ShapedType>(op.getDpsInitOperand(0)->get().getType());
 +    if (!hasAnyVFeature(targetAttr.getConfiguration()) &&
 +        isa<FloatType>(outType.getElementType())) {
-+      // A single row over weights stored by k instead reads 16 columns, one
-+      // cache line, at each k.
++      // 16 f32 columns fill one cache line.
 +      int64_t n = op.getNumLoops() - 2;
 +      AffineMap rhsMap = op.getMatchingIndexingMap(op.getDpsInputOperand(1));
 +      bool singleRow = n > 0 && op.getStaticLoopRanges()[n - 1] == 1 &&
@@ -50,14 +53,11 @@
      // RISC-V natively supports scalar x vector operations so we don't have to
      // vectorize dimension k. Vectorizing dimension k results in a vector load
      // and a sequence of vrgather ops to implement the broadcast explicitly.
-@@ -2596,6 +2615,15 @@
+@@ -2596,6 +2614,12 @@ static LogicalResult setRootConfig(mlir::FunctionOpInterface entryPointFn,
        vecTileSizes[i] = 0;
      }
    }
-+  // Tiling N as a common parallel dimension puts the K2 loop, and with it the QK
-+  // matmul and the softmax exponentials, inside the N loop. The scores do not
-+  // depend on N, so every N tile would recompute them. Keep a small static N
-+  // whole so that the scores are computed once per query.
++  // Every tile of N recomputes the QK scores and their softmax.
 +  for (int i : opInfo.getNDims()) {
 +    if (ShapedType::isStatic(ubs[i]) && ubs[i] <= kTypicalK1Threshold) {
 +      vecTileSizes[i] = 0;
@@ -66,9 +66,66 @@
    for (auto i : llvm::seq<int64_t>(0, vecTileSizeBounds.size())) {
      if (vecTileSizes[i] == 0) {
        continue;
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/LLVMCPUTileAndFuseProducerConsumer.cpp b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/LLVMCPUTileAndFuseProducerConsumer.cpp
+index 0d26f70..4fefe82 100644
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/LLVMCPUTileAndFuseProducerConsumer.cpp
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/LLVMCPUTileAndFuseProducerConsumer.cpp
+@@ -171,9 +171,12 @@ tileRootAndFuseProducerConsumer(IRRewriter &rewriter, TilingInterface rootOp,
+       -> std::optional<scf::SCFTileAndFuseOptions::ControlFnResult> {
+     Operation *owner = originalProducer.getOwner();
+     bool yieldProducerReplacement = yieldReplacementsFor.contains(owner);
++    bool recomputedEveryStep =
++        llvm::all_of(candidateSliceOp.getMixedOffsets(), isZeroInteger);
+     // Do not fuse destination operands if onlyFuseProducerInputOperands is
+     // true.
+-    bool shouldFuse = !(onlyFuseProducerInputOperands && isDestinationOperand);
++    bool shouldFuse = !(onlyFuseProducerInputOperands &&
++                        (isDestinationOperand || recomputedEveryStep));
+     if (shouldFuse) {
+       return scf::SCFTileAndFuseOptions::ControlFnResult{
+           yieldProducerReplacement};
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/test/tile_and_fuse_producer_consumer_anchoring_root_op.mlir b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/test/tile_and_fuse_producer_consumer_anchoring_root_op.mlir
+index 220f9fa..35d07ca 100644
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/test/tile_and_fuse_producer_consumer_anchoring_root_op.mlir
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/LLVMCPU/test/tile_and_fuse_producer_consumer_anchoring_root_op.mlir
+@@ -104,6 +104,32 @@ func.func @dequant_avgpool(%arg0: tensor<1x320x65x65xi8>) -> tensor<1x320x1x1xf3
+ 
+ // -----
+ 
++#config = #iree_cpu.lowering_config<distribution = [0, 0], vector_reduction = [0, 2]>
++#map = affine_map<(d0, d1) -> (d0, d1)>
++#map1 = affine_map<(d0, d1) -> (d0)>
++func.func @softmax_sum(%arg0: tensor<?x91xf32>, %max_init: tensor<?xf32>, %sum_init: tensor<?xf32>) -> tensor<?xf32> {
++  %max = linalg.generic {indexing_maps = [#map, #map1], iterator_types = ["parallel", "reduction"]} ins(%arg0 : tensor<?x91xf32>) outs(%max_init : tensor<?xf32>) {
++  ^bb0(%in: f32, %out: f32):
++    %0 = arith.maxnumf %in, %out : f32
++    linalg.yield %0 : f32
++  } -> tensor<?xf32>
++  %sum = linalg.generic {indexing_maps = [#map, #map1, #map1], iterator_types = ["parallel", "reduction"]} ins(%arg0, %max : tensor<?x91xf32>, tensor<?xf32>) outs(%sum_init : tensor<?xf32>) attrs = {lowering_config = #config} {
++  ^bb0(%in: f32, %in_0: f32, %out: f32):
++    %0 = arith.subf %in, %in_0 : f32
++    %1 = math.exp %0 : f32
++    %2 = arith.addf %1, %out : f32
++    linalg.yield %2 : f32
++  } -> tensor<?xf32>
++  return %sum : tensor<?xf32>
++}
++// CHECK-REDUCTION-LABEL: func.func @softmax_sum(
++// CHECK-REDUCTION:         arith.maxnumf
++// CHECK-REDUCTION:         scf.for
++// CHECK-REDUCTION-NOT:       arith.maxnumf
++// CHECK-REDUCTION:           math.exp
++
++// -----
++
+ // Silently bail in the case of no root op.
+ func.func @silently_bail_no_root_op(%arg0: tensor<1x2x1x2xi8>, %arg1: tensor<1x2x4x2xi8>, %arg2: tensor<1x1x1x4xi32>) -> tensor<1x1x1x4xi32> {
+   %c1794_i32 = arith.constant 1794 : i32
+diff --git a/third_party/iree_bar/runtime/src/iree/base/allocator.c b/third_party/iree_bar/runtime/src/iree/base/allocator.c
+index 1cecd0d..bf71be1 100644
 --- a/third_party/iree_bar/runtime/src/iree/base/allocator.c
 +++ b/third_party/iree_bar/runtime/src/iree/base/allocator.c
-@@ -287,7 +287,7 @@
+@@ -287,7 +287,7 @@ static inline void iree_aligned_ptr_set_base(void* aligned_ptr,
    ptr_ref[-1] = base_ptr;
  }
  
@@ -77,7 +134,7 @@
      iree_allocator_t allocator, iree_host_size_t byte_length,
      iree_host_size_t min_alignment, iree_host_size_t offset, void** out_ptr) {
    IREE_ASSERT_ARGUMENT(out_ptr);
-@@ -312,8 +312,8 @@
+@@ -312,8 +312,8 @@ IREE_API_EXPORT iree_status_t iree_allocator_malloc_aligned(
                              "aligned allocation size overflow");
    }
    void* unaligned_ptr = NULL;
@@ -88,7 +145,7 @@
    void* aligned_ptr = iree_aligned_ptr(unaligned_ptr, alignment, offset);
  
    iree_aligned_ptr_set_base(aligned_ptr, unaligned_ptr);
-@@ -321,6 +321,15 @@
+@@ -321,6 +321,15 @@ IREE_API_EXPORT iree_status_t iree_allocator_malloc_aligned(
    return iree_ok_status();
  }
  
@@ -104,9 +161,11 @@
  IREE_API_EXPORT iree_status_t iree_allocator_realloc_aligned(
      iree_allocator_t allocator, iree_host_size_t byte_length,
      iree_host_size_t min_alignment, iree_host_size_t offset, void** inout_ptr) {
+diff --git a/third_party/iree_bar/runtime/src/iree/base/allocator.h b/third_party/iree_bar/runtime/src/iree/base/allocator.h
+index 5e5901c..b6fa2a0 100644
 --- a/third_party/iree_bar/runtime/src/iree/base/allocator.h
 +++ b/third_party/iree_bar/runtime/src/iree/base/allocator.h
-@@ -634,6 +634,11 @@
+@@ -634,6 +634,11 @@ IREE_API_EXPORT iree_status_t iree_allocator_malloc_aligned(
      iree_allocator_t allocator, iree_host_size_t byte_length,
      iree_host_size_t min_alignment, iree_host_size_t offset, void** out_ptr);
  
@@ -118,9 +177,11 @@
  // Reallocates memory to |byte_length|, growing or shrinking as needed.
  // Only valid on memory allocated with iree_allocator_malloc_aligned.
  // The newly reallocated memory will have the byte at |offset| aligned to at
+diff --git a/third_party/iree_bar/runtime/src/iree/hal/buffer_heap.c b/third_party/iree_bar/runtime/src/iree/hal/buffer_heap.c
+index e722678..cdfdb6a 100644
 --- a/third_party/iree_bar/runtime/src/iree/hal/buffer_heap.c
 +++ b/third_party/iree_bar/runtime/src/iree/hal/buffer_heap.c
-@@ -66,7 +66,7 @@
+@@ -66,7 +66,7 @@ static iree_status_t iree_hal_heap_buffer_allocate_split(
    // It must be aligned to the minimum buffer alignment.
    out_data->data_length = allocation_size;
    uint8_t* data_ptr = 0;
@@ -129,7 +190,7 @@
        data_allocator, allocation_size, IREE_HAL_HEAP_BUFFER_ALIGNMENT,
        /*offset=*/0, (void**)&data_ptr));
    IREE_ASSERT_TRUE(iree_host_size_has_alignment(
-@@ -99,9 +99,10 @@
+@@ -99,9 +99,10 @@ static iree_status_t iree_hal_heap_buffer_allocate_slab(
    // Allocate with the data starting at offset header_size aligned to the
    // minimum required buffer alignment. The header itself will still be aligned
    // to the natural alignment but our buffer alignment is often much larger.
@@ -137,10 +198,12 @@
 +  IREE_RETURN_IF_ERROR(iree_allocator_malloc_aligned_uninitialized(
        host_allocator, total_size, IREE_HAL_HEAP_BUFFER_ALIGNMENT, header_size,
        (void**)&buffer));
-+  memset(buffer, 0, sizeof(*buffer));  // the storage stays undefined
++  memset(buffer, 0, sizeof(*buffer));
    *out_buffer = buffer;
  
    // Set bit indicating that we need to free the metadata with
+diff --git a/third_party/iree_bar/runtime/src/iree/hal/local/elf/platform/generic.c b/third_party/iree_bar/runtime/src/iree/hal/local/elf/platform/generic.c
+index 1292703..b4b6ebb 100644
 --- a/third_party/iree_bar/runtime/src/iree/hal/local/elf/platform/generic.c
 +++ b/third_party/iree_bar/runtime/src/iree/hal/local/elf/platform/generic.c
 @@ -15,6 +15,10 @@
@@ -154,7 +217,7 @@
  iree_status_t iree_memory_view_reserve(iree_memory_view_flags_t flags,
                                         iree_host_size_t total_length,
                                         iree_allocator_t host_allocator,
-@@ -22,7 +26,9 @@
+@@ -22,7 +26,9 @@ iree_status_t iree_memory_view_reserve(iree_memory_view_flags_t flags,
    *out_base_address = NULL;
    IREE_TRACE_ZONE_BEGIN(z0);
    iree_status_t status =
@@ -165,7 +228,7 @@
    IREE_TRACE_ZONE_END(z0);
    return status;
  }
-@@ -30,7 +36,7 @@
+@@ -30,7 +36,7 @@ iree_status_t iree_memory_view_reserve(iree_memory_view_flags_t flags,
  void iree_memory_view_release(void* base_address, iree_host_size_t total_length,
                                iree_allocator_t host_allocator) {
    IREE_TRACE_ZONE_BEGIN(z0);

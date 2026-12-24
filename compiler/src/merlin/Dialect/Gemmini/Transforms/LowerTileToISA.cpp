@@ -29,6 +29,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include <cmath>
 #include <functional>
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
 
 #include "compiler/src/merlin/Dialect/Gemmini/IR/GemminiOps.h"
@@ -56,67 +57,21 @@ namespace mlir::iree_compiler::Gemmini {
 
 namespace {
 
-// True when `quant` is fptosi(min(max(roundeven(sitofp(source)) + 0, -128), 127))
-// on an i8 source. Every i8 value is an exact f32 integer inside the clamp, so
-// the chain returns its input.
-static bool isIdentityRequant(arith::FPToSIOp quant, Value source) {
-	auto isConstant = [](Value value, double expected) {
-		FloatAttr attr;
-		return matchPattern(value, m_Constant(&attr)) &&
-			attr.getValueAsDouble() == expected;
-	};
-	auto minF = quant.getIn().getDefiningOp<arith::MinimumFOp>();
-	if (!minF || !isConstant(minF.getRhs(), 127.0))
-		return false;
-	auto maxF = minF.getLhs().getDefiningOp<arith::MaximumFOp>();
-	if (!maxF || !isConstant(maxF.getRhs(), -128.0))
-		return false;
-	auto add = maxF.getLhs().getDefiningOp<arith::AddFOp>();
-	if (!add || !isConstant(add.getRhs(), 0.0))
-		return false;
-	auto round = add.getLhs().getDefiningOp<math::RoundEvenOp>();
-	if (!round)
-		return false;
-	auto cast = round.getOperand().getDefiningOp<arith::SIToFPOp>();
-	return cast && cast.getIn() == source && source.getType().isInteger(8) &&
-		quant.getType().isInteger(8);
-}
-
-// Returns x when `value` is x > 0 ? x : 0, and null otherwise.
-static Value matchReluSource(Value value) {
-	auto select = value.getDefiningOp<arith::SelectOp>();
-	auto compare = select ? select.getCondition().getDefiningOp<arith::CmpIOp>()
-						  : nullptr;
-	if (!compare || compare.getPredicate() != arith::CmpIPredicate::sgt ||
-		compare.getLhs() != select.getTrueValue() ||
-		!matchPattern(compare.getRhs(), m_Zero()) ||
-		!matchPattern(select.getFalseValue(), m_Zero()))
-		return nullptr;
-	return select.getTrueValue();
-}
-
 struct FoldIdentityRequant final : OpRewritePattern<arith::FPToSIOp> {
 	using OpRewritePattern::OpRewritePattern;
 
 	LogicalResult matchAndRewrite(
 		arith::FPToSIOp op, PatternRewriter &rewriter) const override {
-		auto minF = op.getIn().getDefiningOp<arith::MinimumFOp>();
-		auto maxF = minF ? minF.getLhs().getDefiningOp<arith::MaximumFOp>()
-						 : nullptr;
-		auto add = maxF ? maxF.getLhs().getDefiningOp<arith::AddFOp>() : nullptr;
-		auto round =
-			add ? add.getLhs().getDefiningOp<math::RoundEvenOp>() : nullptr;
-		auto cast =
-			round ? round.getOperand().getDefiningOp<arith::SIToFPOp>() : nullptr;
-		if (!cast || !isIdentityRequant(op, cast.getIn()))
+		Value source = getIdentityRequantSource(op);
+		if (!source)
 			return failure();
-		rewriter.replaceOp(op, cast.getIn());
+		rewriter.replaceOp(op, source);
 		return success();
 	}
 };
 
-// Collects the i8 values that `value` is computed from, looking through scalar
-// ops. A subexpression with a non-i8 input contributes its nearest i8 result.
+// Collects the i8 values that `value` is computed from. Returns false if it also
+// depends on anything else that is not a constant.
 static bool collectInt8Leaves(
 	Value value, Block *body, llvm::SmallSetVector<Value, 2> &leaves) {
 	Operation *def = value.getDefiningOp();
@@ -140,9 +95,6 @@ static bool collectInt8Leaves(
 	return isInt8;
 }
 
-// Evaluates `value` for the leaf values already in `known`, with the f32
-// arithmetic the target would use. Returns nullopt for an op outside the
-// quantize/dequantize vocabulary or a non-finite intermediate.
 static std::optional<float> evaluateScalar(
 	Value value, llvm::SmallDenseMap<Value, float> &known) {
 	if (auto it = known.find(value); it != known.end())
@@ -192,10 +144,6 @@ static std::optional<float> evaluateScalar(
 	return result;
 }
 
-// Replaces f32 requantization of one or two i8 values with a table of all its
-// results: the shortcut additions of ResNet-50 otherwise spend a division and a
-// rounding per element on the scalar core. Every entry is computed with the same
-// f32 operations, so the result does not change.
 struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
 
@@ -214,13 +162,16 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 		if (!collectInt8Leaves(yielded, body, leaves) || leaves.empty() ||
 			leaves.size() > 2 || leaves.contains(yielded))
 			return failure();
-		// Only divisions make the scalar form slower than two loads.
+		auto module = op->getParentOfType<ModuleOp>();
+		if (!llvm::hasSingleElement(module.getOps<FunctionOpInterface>()))
+			return failure();
+		// Rocket divides floats slowly, so only a body that divides gets a table.
+		bool isSlow = llvm::any_of(
+			*body, [](Operation &o) { return isa<arith::DivFOp>(o); });
 		int64_t entries = leaves.size() == 1 ? 256 : 65536;
-		if (outType.getNumElements() < entries ||
-			llvm::none_of(*body, [](Operation &o) { return isa<arith::DivFOp>(o); }))
+		if (outType.getNumElements() < entries || !isSlow)
 			return failure();
 
-		// The table index is the leaves' bytes, first leaf high.
 		SmallVector<int8_t> table(entries);
 		for (int64_t i = 0; i < entries; ++i) {
 			llvm::SmallDenseMap<Value, float> known;
@@ -233,8 +184,6 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 			table[i] = static_cast<int8_t>(*result);
 		}
 
-		// A dispatch module holds this one function, so nothing else touches it.
-		auto module = op->getParentOfType<ModuleOp>();
 		SymbolTable symbols(module);
 		Location loc = op.getLoc();
 		auto tableType = MemRefType::get({entries}, rewriter.getI8Type());
@@ -270,8 +219,6 @@ struct TabulateInt8Epilogue final : OpRewritePattern<linalg::GenericOp> {
 	}
 };
 
-// Returns the fill that zeroes `out` for `matmul`, if nothing between the two can
-// touch memory. Loading those zeros as D costs a full-width mvin per output.
 static linalg::FillOp findZeroInitializer(linalg::MatmulOp matmul, Value out) {
 	for (Operation *prev = matmul->getPrevNode(); prev;
 		prev = prev->getPrevNode()) {
@@ -300,9 +247,6 @@ static std::optional<int64_t> getBindingOrdinal(Value value, bool &readOnly) {
 	return binding.getBinding().getZExtValue();
 }
 
-// The buffer that receives the matmul's folded i8 store when a software epilogue
-// still has to run. The epilogue's own result buffer works, with no temporary,
-// when it is an i8 buffer of the same shape that no other epilogue input can alias.
 static Value getInPlaceEpilogueBuffer(
 	linalg::GenericOp epilogue, Value acc, MemRefType accType) {
 	Value out = epilogue.getDpsInits()[0];
@@ -1560,8 +1504,19 @@ static LogicalResult makeFoldOperandsAvailable(
   return success();
 }
 
-// Passes `bias` as Gemmini's D operand. A rank-1 bias becomes a one-row view that
-// the hardware replays across every output row.
+// The epilogue's own output when Gemmini can write there first, and otherwise a
+// stack buffer.
+static Value getInt8Destination(linalg::GenericOp epilogue, Value acc,
+	MemRefType accType, linalg::MatmulOp matmul, PatternRewriter &rewriter) {
+	Value inPlace = getInPlaceEpilogueBuffer(epilogue, acc, accType);
+	if (inPlace &&
+		succeeded(makeFoldOperandsAvailable(ValueRange{inPlace}, matmul, rewriter)))
+		return inPlace;
+	return rewriter.create<memref::AllocaOp>(matmul.getLoc(),
+		MemRefType::get(accType.getShape(), rewriter.getIntegerType(8)));
+}
+
+// Gemmini replays a one-row D across every output row.
 static Value getBiasOperand(Value bias, bool &repeatingBias, Location loc,
 	PatternRewriter &rewriter) {
 	auto type = cast<MemRefType>(bias.getType());
@@ -1620,7 +1575,7 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
 		}
 
 
-		// Look for the fill first: the allocas created below would hide it.
+		// Search before creating the allocas below, which would end the search.
 		linalg::FillOp zeroInitializer = findZeroInitializer(op, out);
 		Location loc = op.getLoc();
 
@@ -1817,16 +1772,8 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
               chainedFold.reset();
 			if (chainedFold.has_value()) {
 				auto destTy = cast<MemRefType>(out.getType());
-				auto i8MemTy = MemRefType::get(
-					destTy.getShape(), rewriter.getIntegerType(8));
-				Value inPlace = getInPlaceEpilogueBuffer(chainedFold->rescaleOp,
-					chainedFold->rescaleOp.getDpsInputs()[0], destTy);
-				if (inPlace && failed(makeFoldOperandsAvailable(
-								   ValueRange{inPlace}, op, rewriter)))
-					inPlace = nullptr;
-				cArray = inPlace
-					? inPlace
-					: rewriter.create<memref::AllocaOp>(loc, i8MemTy).getResult();
+				cArray = getInt8Destination(chainedFold->rescaleOp,
+					chainedFold->rescaleOp.getDpsInputs()[0], destTy, op, rewriter);
 				accScale = llvm::APFloat(chainedFold->accScale);
 				fullCFinal = false;
 				if (chainedFold->biasAddOp) {
@@ -1848,19 +1795,10 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
                   headSplit.reset();
 				if (headSplit.has_value()) {
 					auto destTy = cast<MemRefType>(out.getType());
-					auto i8MemTy = MemRefType::get(
-						destTy.getShape(), rewriter.getIntegerType(8));
-					Value inPlace = getInPlaceEpilogueBuffer(headSplit->chainedOp,
+					cArray = getInt8Destination(headSplit->chainedOp,
 						headSplit->chainedOp
 							.getDpsInputs()[headSplit->sourceInputIndex],
-						destTy);
-					if (inPlace && failed(makeFoldOperandsAvailable(
-									   ValueRange{inPlace}, op, rewriter)))
-						inPlace = nullptr;
-					cArray = inPlace
-						? inPlace
-						: rewriter.create<memref::AllocaOp>(loc, i8MemTy)
-							  .getResult();
+						destTy, op, rewriter);
 					accScale = llvm::APFloat(headSplit->accScale);
 					fullCFinal = false;
 					if (headSplit->biasAddOp) {
@@ -2091,78 +2029,6 @@ struct LowerBufferizedLinalgConvToTileConv final
 		return yield.getOperand(0) == add.getResult();
 	}
 
-	// Match the indexing maps of a 6-loop HWC conv:
-	//   in:     (oh, ow, oc, fh, fw, ic) -> (oh*sH + fh, ow*sW + fw, ic)
-	//   filter: (oh, ow, oc, fh, fw, ic) -> (fh, fw, ic, oc)
-	//   out:    (oh, ow, oc, fh, fw, ic) -> (oh, ow, oc)
-	// Returns the stride (assumed sH == sW).
-	static std::optional<int64_t> matchConvMaps(linalg::GenericOp op) {
-		auto maps = op.getIndexingMapsArray();
-		if (maps.size() != 3)
-			return std::nullopt;
-		// Output map: (d0..d5) -> (d0, d1, d2). Identity on the 3 parallel
-		// dims, drops the 3 reduction dims.
-		AffineMap outMap = maps[2];
-		if (outMap.getNumResults() != 3)
-			return std::nullopt;
-		MLIRContext *ctx = op.getContext();
-		AffineExpr d0 = getAffineDimExpr(0, ctx);
-		AffineExpr d1 = getAffineDimExpr(1, ctx);
-		AffineExpr d2 = getAffineDimExpr(2, ctx);
-		AffineExpr d3 = getAffineDimExpr(3, ctx);
-		AffineExpr d4 = getAffineDimExpr(4, ctx);
-		AffineExpr d5 = getAffineDimExpr(5, ctx);
-		if (outMap.getResult(0) != d0 || outMap.getResult(1) != d1 ||
-			outMap.getResult(2) != d2)
-			return std::nullopt;
-		// Filter map: (fh, fw, ic, oc) = (d3, d4, d5, d2).
-		AffineMap filMap = maps[1];
-		if (filMap.getNumResults() != 4)
-			return std::nullopt;
-		if (filMap.getResult(0) != d3 || filMap.getResult(1) != d4 ||
-			filMap.getResult(2) != d5 || filMap.getResult(3) != d2)
-			return std::nullopt;
-		// Input map: (oh*S + fh, ow*S + fw, ic). Extract S from coefficient.
-		AffineMap inMap = maps[0];
-		if (inMap.getNumResults() != 3)
-			return std::nullopt;
-		if (inMap.getResult(2) != d5)
-			return std::nullopt;
-		auto extractStride = [&](AffineExpr e, AffineExpr base,
-								 AffineExpr offset) -> std::optional<int64_t> {
-			auto add = dyn_cast<AffineBinaryOpExpr>(e);
-			if (!add || add.getKind() != AffineExprKind::Add)
-				return std::nullopt;
-			AffineExpr lhs = add.getLHS();
-			AffineExpr rhs = add.getRHS();
-			if (rhs != offset && lhs != offset)
-				return std::nullopt;
-			AffineExpr scaled = (rhs == offset) ? lhs : rhs;
-			if (scaled == base)
-				return 1;
-			// scaled == S * base
-			auto mul = dyn_cast<AffineBinaryOpExpr>(scaled);
-			if (!mul || mul.getKind() != AffineExprKind::Mul)
-				return std::nullopt;
-			auto cst = dyn_cast<AffineConstantExpr>(mul.getLHS());
-			AffineExpr otherSide = mul.getRHS();
-			if (!cst) {
-				cst = dyn_cast<AffineConstantExpr>(mul.getRHS());
-				otherSide = mul.getLHS();
-			}
-			if (!cst)
-				return std::nullopt;
-			if (otherSide != base)
-				return std::nullopt;
-			return cst.getValue();
-		};
-		auto sH = extractStride(inMap.getResult(0), d0, d3);
-		auto sW = extractStride(inMap.getResult(1), d1, d4);
-		if (!sH || !sW || *sH != *sW)
-			return std::nullopt;
-		return *sH;
-	}
-
 	LogicalResult matchAndRewrite(
 		linalg::GenericOp op, PatternRewriter &rewriter) const override {
 		if (op.hasPureTensorSemantics())
@@ -2171,17 +2037,6 @@ struct LowerBufferizedLinalgConvToTileConv final
 			return failure();
 		if (op.getNumDpsInputs() != 2 || op.getNumDpsInits() != 1)
 			return failure();
-		auto iters = op.getIteratorTypesArray();
-		int nPar = 0, nRed = 0;
-		for (auto k : iters) {
-			if (k == utils::IteratorType::parallel)
-				++nPar;
-			else if (k == utils::IteratorType::reduction)
-				++nRed;
-		}
-		if (nPar != 3 || nRed != 3)
-			return failure();
-
 		auto inTy = dyn_cast<MemRefType>(op.getDpsInputs()[0].getType());
 		auto filTy = dyn_cast<MemRefType>(op.getDpsInputs()[1].getType());
 		auto outTy = dyn_cast<MemRefType>(op.getDpsInits()[0].getType());
@@ -2195,7 +2050,7 @@ struct LowerBufferizedLinalgConvToTileConv final
 			return failure();
 		if (!matchConvBody(op))
 			return failure();
-		auto strideOpt = matchConvMaps(op);
+		std::optional<int64_t> strideOpt = getConvLoopStride(op);
 		if (!strideOpt)
 			return failure();
 		int64_t stride = *strideOpt;
@@ -2226,131 +2081,63 @@ struct LowerBufferizedLinalgConvToTileConv final
 		if (!tail)
 			return failure();
 
-		// The tail must take (conv_i32, bias_i32) and write i8.
-		if (tail.getNumDpsInputs() != 2 || tail.getNumDpsInits() != 1)
+		// The tail must take conv_i32 and an optional bias_i32, and write i8.
+		bool hasBias = tail.getNumDpsInputs() == 2;
+		if ((!hasBias && tail.getNumDpsInputs() != 1) ||
+			tail.getNumDpsInits() != 1)
 			return failure();
 		auto tailOutTy = dyn_cast<MemRefType>(tail.getDpsInits()[0].getType());
 		if (!tailOutTy || !tailOutTy.getElementType().isSignlessInteger(8))
 			return failure();
-		int convIdx = -1, biasIdx = -1;
-		if (tail.getDpsInputs()[0] == convDest) {
-			convIdx = 0;
-			biasIdx = 1;
-		} else if (tail.getDpsInputs()[1] == convDest) {
-			convIdx = 1;
-			biasIdx = 0;
-		} else {
+		int convIdx = tail.getDpsInputs()[0] == convDest ? 0 : 1;
+		if (convIdx == 1 && (!hasBias || tail.getDpsInputs()[1] != convDest))
 			return failure();
-		}
-		auto biasTy =
-			dyn_cast<MemRefType>(tail.getDpsInputs()[biasIdx].getType());
-		if (!biasTy || !biasTy.getElementType().isSignlessInteger(32))
-			return failure();
-		// Bias must be either rank-1 (Fxi32) with broadcast indexing, OR
-		// rank-3 (HxWxF) with identity indexing (we'll prefer rank-1).
 		auto tailMaps = tail.getIndexingMapsArray();
-		if (tailMaps.size() != 3)
-			return failure();
 		if (!tailMaps[convIdx].isIdentity())
 			return failure();
-		// Verify tail body matches one of two shapes:
-		//  (A) 9 ops, no ReLU: addi(conv, bias) → sitofp → mulf scale_in →
-		//      divf scale_out → roundeven → addf 0 → max -128 → min 127 →
-		//      fptosi.
-		//  (B) 17 ops, with ReLU: case (A) + cmpi sgt 0 → select → sitofp →
-		//      roundeven → addf 0 → max -128 → min 127 → fptosi.
 		Block &tbody = tail.getRegion().front();
-		SmallVector<Operation *> tops;
-		for (Operation &nested : tbody.without_terminator())
-			tops.push_back(&nested);
-		auto tyield = dyn_cast<linalg::YieldOp>(tbody.getTerminator());
-		if (!tyield)
-			return failure();
-		// Shape (B) requantizes a second time after the ReLU, but with no scale:
-		// it rounds and clamps an integer already in [0, 127], so it is the
-		// identity and the store's ReLU expresses the whole tail exactly. The
-		// ReLU may also come without that second requantization.
-		if (tops.size() != 9 && tops.size() != 11 && tops.size() != 17)
-			return failure();
-		bool tailRelu = tops.size() != 9;
-		auto addi = dyn_cast<arith::AddIOp>(tops[0]);
-		auto sf2 = dyn_cast<arith::SIToFPOp>(tops[1]);
-		auto mf = dyn_cast<arith::MulFOp>(tops[2]);
-		auto df = dyn_cast<arith::DivFOp>(tops[3]);
-		auto rd = dyn_cast<math::RoundEvenOp>(tops[4]);
-		auto af = dyn_cast<arith::AddFOp>(tops[5]);
-		auto mx = dyn_cast<arith::MaximumFOp>(tops[6]);
-		auto mn = dyn_cast<arith::MinimumFOp>(tops[7]);
-		auto fp = dyn_cast<arith::FPToSIOp>(tops[8]);
-		if (!addi || !sf2 || !mf || !df || !rd || !af || !mx || !mn || !fp)
-			return failure();
-		Value convBB = tbody.getArgument(convIdx);
-		Value biasBB = tbody.getArgument(biasIdx);
-		Value lhsA = addi.getLhs(), rhsA = addi.getRhs();
-		if (!((lhsA == convBB && rhsA == biasBB) ||
-				(lhsA == biasBB && rhsA == convBB)))
-			return failure();
-		if (sf2.getIn() != addi.getResult())
-			return failure();
-		if (mf.getLhs() != sf2.getResult())
-			return failure();
-		if (df.getLhs() != mf.getResult())
-			return failure();
-		if (rd.getOperand() != df.getResult())
-			return failure();
-		if (af.getLhs() != rd.getResult())
-			return failure();
-		if (mx.getLhs() != af.getResult())
-			return failure();
-		if (mn.getLhs() != mx.getResult())
-			return failure();
-		if (fp.getIn() != mn.getResult())
-			return failure();
-		if (!tailRelu) {
-			if (tyield.getOperand(0) != fp.getResult())
+		Value acc = tbody.getArgument(convIdx), bias;
+		if (hasBias) {
+			int biasIdx = 1 - convIdx;
+			bias = tail.getDpsInputs()[biasIdx];
+			auto biasTy = dyn_cast<MemRefType>(bias.getType());
+			if (!biasTy || !biasTy.getElementType().isSignlessInteger(32) ||
+				!isPacked(biasTy) || !isPerChannelBias(tailMaps[biasIdx]))
 				return failure();
-		} else {
-			Value relu = tyield.getOperand(0);
-			if (auto requant = relu.getDefiningOp<arith::FPToSIOp>()) {
-				relu = tops[10]->getResult(0);
-				if (!isIdentityRequant(requant, relu))
-					return failure();
-			}
-			if (matchReluSource(relu) != fp.getResult())
+			auto addi = acc.hasOneUse()
+				? dyn_cast<arith::AddIOp>(*acc.user_begin())
+				: nullptr;
+			if (!addi ||
+				!llvm::is_contained(
+					addi->getOperands(), tbody.getArgument(biasIdx)))
 				return failure();
+			acc = addi;
 		}
-
-		auto fconst = [&](Value v) -> std::optional<double> {
-			auto cst = v.getDefiningOp<arith::ConstantOp>();
-			if (!cst)
-				return std::nullopt;
-			auto attr = dyn_cast<FloatAttr>(cst.getValue());
-			return attr ? std::optional<double>(attr.getValueAsDouble())
-						: std::nullopt;
-		};
-		auto zp = fconst(af.getRhs());
-		auto qmin = fconst(mx.getRhs());
-		auto qmax = fconst(mn.getRhs());
-		if (!zp || !qmin || !qmax)
+		std::optional<ConvStore> store = matchConvStore(acc);
+		if (!store || tbody.getTerminator()->getOperand(0) != store->stored)
 			return failure();
-		if (*zp != 0.0 || *qmin != -128.0 || *qmax != 127.0)
-			return failure();
-		auto scaleIn = fconst(mf.getRhs());
-		auto scaleOut = fconst(df.getRhs());
-		if (!scaleIn || !scaleOut || *scaleOut == 0.0)
-			return failure();
-		double net = *scaleIn / *scaleOut;
+		double net = store->scaleIn / store->scaleOut;
 
 		// Output layout: tail's output indexing map determines whether the
 		// output is HWC (identity) or transposed (e.g., HWC→CHW). Currently
 		// only handle identity output; if transposed, emit tile_conv into a
 		// fresh HWC alloca and rewrite the tail to a pure i8 transpose.
-		bool tailIsTranspose = !tailMaps[2].isIdentity();
+		bool tailIsTranspose = !tailMaps.back().isIdentity();
 
-		// The tail's output view may be created after the convolution.
-		if (failed(makeFoldOperandsAvailable(
-				ValueRange{tail.getDpsInits()[0], tail.getDpsInputs()[biasIdx]},
-				op, rewriter)))
+		if (!isPacked(inTy) || !isPacked(filTy))
+			return failure();
+		if (!tailIsTranspose) {
+			FailureOr<int64_t> pitch = getOutputRowPitchInPixels(tailOutTy);
+			bool isSquare = inTy.getDimSize(0) == inTy.getDimSize(1) &&
+				outTy.getDimSize(0) == outTy.getDimSize(1);
+			if (failed(pitch) || (*pitch != outTy.getDimSize(1) && !isSquare))
+				return failure();
+		}
+
+		SmallVector<Value> operands = {tail.getDpsInits()[0]};
+		if (hasBias)
+			operands.push_back(bias);
+		if (failed(makeFoldOperandsAvailable(operands, op, rewriter)))
 			return failure();
 
 		Location loc = op.getLoc();
@@ -2392,7 +2179,14 @@ struct LowerBufferizedLinalgConvToTileConv final
 		}
 
 		// Bias plumbing. TileConvOp expects a memref bias (rank-1 F).
-		Value biasMemRef = tail.getDpsInputs()[biasIdx];
+		if (!hasBias) {
+			bias = rewriter.create<memref::AllocaOp>(loc,
+				MemRefType::get(
+					{outTy.getDimSize(2)}, rewriter.getI32Type()));
+			Value zero = rewriter.create<arith::ConstantOp>(
+				loc, rewriter.getI32IntegerAttr(0));
+			rewriter.create<linalg::FillOp>(loc, zero, bias);
+		}
 
 		// Emit the tile_conv. Out dims pulled from the output type; kernel
 		// dim from the filter.
@@ -2407,13 +2201,13 @@ struct LowerBufferizedLinalgConvToTileConv final
 			inputNHWC, // input (NHWC)
 			tileConvOut, // output (NHWC i8)
 			op.getDpsInputs()[1], // weights (HWCF)
-			biasMemRef, // bias (F)
+			bias, // bias (F)
 			outRowDim, outColDim, kernelDim,
 			/*stride=*/stride,
 			/*inputDilation=*/(int64_t)1,
 			/*kernelDilation=*/(int64_t)1,
 			/*padding=*/(int64_t)0,
-			/*act=*/(int64_t)(tailRelu ? 1 : 0),
+			/*act=*/(int64_t)(store->relu ? 1 : 0),
 			/*scale=*/llvm::APFloat((float)net),
 			/*poolSize=*/(int64_t)0,
 			/*poolStride=*/(int64_t)0,
@@ -2429,7 +2223,7 @@ struct LowerBufferizedLinalgConvToTileConv final
 			// ins(hwc_alloca), outs(original_outs), body = yield %in.
 			OpBuilder::InsertionGuard g(rewriter);
 			rewriter.setInsertionPoint(tail);
-			SmallVector<AffineMap> newMaps = {tailMaps[convIdx], tailMaps[2]};
+			SmallVector<AffineMap> newMaps = {tailMaps[convIdx], tailMaps.back()};
 			SmallVector<utils::IteratorType> newIter;
 			for (auto t : tail.getIteratorTypesArray())
 				newIter.push_back(t);
@@ -2702,7 +2496,6 @@ struct GemminiLowerTileToISAPass final
 		if (failed(applyPatternsGreedily(func, std::move(patterns)))) {
 			signalPassFailure();
 		}
-		// After the folds above, which match the unsimplified ReLU tail.
 		RewritePatternSet epiloguePatterns(&getContext());
 		epiloguePatterns.add<FoldIdentityRequant>(&getContext());
 		if (failed(applyPatternsGreedily(func, std::move(epiloguePatterns))))
