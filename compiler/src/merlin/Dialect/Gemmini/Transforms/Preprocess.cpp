@@ -27,9 +27,9 @@
 //===---------------------------------------------------------------------===//
 
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ExactStore.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Int8Table.h"
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/Passes.h"
-#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ZeroPoint.h"
 
 #include <numeric>
 #include <optional>
@@ -1378,14 +1378,10 @@ static bool readsPerChannelBias(OpOperand *bias) {
 	return isPerChannelBias(map);
 }
 
-/// The scalar that Gemmini's convolution loop holds in its accumulator once it
-/// has added the bias. Null if the loop cannot run `conv`.
-static Value getConvLoopAccumulator(linalg::GenericOp conv) {
-	// IREE fuses a slice into the convolution, which leaves gaps between rows.
-	if (!getConvLoopStride(conv) ||
-		conv.getDpsInputs()[0].getDefiningOp<tensor::ExtractSliceOp>())
-		return nullptr;
-	Value acc = getElementwiseUse(conv.getResult(0));
+/// The scalar that Gemmini holds in its accumulator once it has added the bias of
+/// `op`, a matmul or convolution. Null if it cannot add that bias.
+static Value getBiasedAccumulator(linalg::LinalgOp op) {
+	Value acc = getElementwiseUse(op->getResult(0));
 	if (!acc || !acc.hasOneUse())
 		return nullptr;
 	auto add = dyn_cast<arith::AddIOp>(*acc.user_begin());
@@ -1400,52 +1396,74 @@ static Value getConvLoopAccumulator(linalg::GenericOp conv) {
 	return add;
 }
 
+/// The same for a convolution that Gemmini's convolution loop runs. Null if the
+/// loop cannot run `conv`.
+static Value getConvLoopAccumulator(linalg::GenericOp conv) {
+	// IREE fuses a slice into the convolution, which leaves gaps between rows.
+	if (!getConvLoopStride(conv) ||
+		conv.getDpsInputs()[0].getDefiningOp<tensor::ExtractSliceOp>())
+		return nullptr;
+	return getBiasedAccumulator(conv);
+}
+
 static std::optional<ConvStore> matchConvLoop(linalg::GenericOp conv) {
 	Value acc = getConvLoopAccumulator(conv);
 	return acc ? matchConvStore(acc) : std::nullopt;
 }
 
+static bool isInt8Contraction(linalg::LinalgOp op) {
+	return op.hasPureTensorSemantics() && op.getNumDpsInputs() == 2 &&
+		op.getNumDpsInits() == 1 &&
+		getElementTypeOrSelf(op.getDpsInputs()[0]).isInteger(8) &&
+		getElementTypeOrSelf(op.getDpsInputs()[1]).isInteger(8) &&
+		getElementTypeOrSelf(op.getDpsInits()[0]).isInteger(32);
+}
+
 static bool isInt8Conv(linalg::GenericOp conv) {
-	return conv.hasPureTensorSemantics() && conv.getNumLoops() == 6 &&
-		conv.getNumDpsInputs() == 2 && conv.getNumDpsInits() == 1 &&
-		getElementTypeOrSelf(conv.getDpsInputs()[0]).isInteger(8) &&
-		getElementTypeOrSelf(conv.getDpsInputs()[1]).isInteger(8) &&
-		getElementTypeOrSelf(conv.getDpsInits()[0]).isInteger(32) &&
+	return isInt8Contraction(conv) && conv.getNumLoops() == 6 &&
 		isMulAccBody(conv);
 }
 
-// Gemmini cannot add a zero point after it rounds, and clips only to [-128, 127].
-// Runs the convolution loop once per store that coverWithShiftedStores picks, and
+// Gemmini cannot add a zero point after it rounds and clips only to [-128, 127].
+// For some small scales it also has no scale that rounds as the model does. Runs
+// the matmul or convolution once per store that coverWithShiftedStores picks, and
 // combines the i8 results on Rocket. Each store serves one part of the range and
 // looks up how far the output moves within that part, so the sum of the lookups is
 // the output.
-struct SplitZeroPointPattern final : OpRewritePattern<linalg::GenericOp> {
-	using OpRewritePattern::OpRewritePattern;
+struct SplitInexactStorePattern final
+	: OpInterfaceRewritePattern<linalg::LinalgOp> {
+	using OpInterfaceRewritePattern::OpInterfaceRewritePattern;
 
-	/// Every store repeats the convolution. More than this many cost more than the
-	/// f32 requantization they avoid, which takes Rocket about 95 cycles per value.
-	static int64_t getMaxStores(linalg::GenericOp conv) {
-		constexpr int64_t kSavedCycles = 80, kMacsPerCycle = 256;
-		auto weights = cast<ShapedType>(conv.getDpsInputs()[1].getType());
+	/// Every store repeats `op` and adds a lookup. More than this many cost more
+	/// than running `op` once and an f32 requantization on Rocket.
+	static int64_t getMaxStores(linalg::LinalgOp op) {
+		constexpr int64_t kRequantCycles = 95, kLookUpCycles = 6;
+		constexpr int64_t kMacsPerCycle = 256;
+		auto weights = cast<ShapedType>(op.getDpsInputs()[1].getType());
 		int64_t macsPerValue =
 			weights.getNumElements() / weights.getShape().back();
-		return std::min<int64_t>(
-			8, 1 + kSavedCycles * kMacsPerCycle / macsPerValue);
+		return (kRequantCycles * kMacsPerCycle + macsPerValue) /
+			(kLookUpCycles * kMacsPerCycle + macsPerValue);
 	}
 
-	static std::optional<Int8Requant> matchRequant(linalg::GenericOp conv) {
-		auto fill = isInt8Conv(conv) && !conv.hasDynamicShape()
-			? conv.getDpsInits()[0].getDefiningOp<linalg::FillOp>()
-			: nullptr;
-		Value acc = fill && matchPattern(fill.getInputs()[0], m_Zero())
-			? getConvLoopAccumulator(conv)
-			: nullptr;
+	static std::optional<Int8Requant> matchRequant(linalg::LinalgOp op) {
+		if (!isInt8Contraction(op) || op.hasDynamicShape())
+			return std::nullopt;
+		auto fill = op.getDpsInits()[0].getDefiningOp<linalg::FillOp>();
+		if (!fill || !matchPattern(fill.getInputs()[0], m_Zero()))
+			return std::nullopt;
+		Value acc;
+		if (isa<linalg::MatmulOp>(op))
+			acc = getBiasedAccumulator(op);
+		else if (auto conv = dyn_cast<linalg::GenericOp>(op.getOperation());
+			conv && isInt8Conv(conv))
+			acc = getConvLoopAccumulator(conv);
 		return acc ? matchAnyInt8Requant(acc) : std::nullopt;
 	}
 
 	LogicalResult matchAndRewrite(
-		linalg::GenericOp conv, PatternRewriter &rewriter) const override {
-		std::optional<Int8Requant> requant = matchRequant(conv);
+		linalg::LinalgOp op, PatternRewriter &rewriter) const override {
+		std::optional<Int8Requant> requant = matchRequant(op);
 		auto isInt8 = [](double v) {
 			return v >= -128 && v <= 127 && v == std::floor(v);
 		};
@@ -1453,30 +1471,31 @@ struct SplitZeroPointPattern final : OpRewritePattern<linalg::GenericOp> {
 			!isInt8(requant->zeroPoint) || !isInt8(requant->low) ||
 			!isInt8(requant->high) || requant->low >= requant->high ||
 			(requant->zeroPoint == 0 && requant->low == -128 &&
-				requant->high == 127))
+				requant->high == 127 &&
+				fitStoreScale(requant->scaleIn, requant->scaleOut)))
 			return failure();
 		int64_t zeroPoint = requant->zeroPoint;
 		int64_t low = requant->low, high = requant->high;
 		std::optional<SmallVector<ShiftedStore>> stores = coverWithShiftedStores(
 			requant->scaleIn, requant->scaleOut, low - zeroPoint,
-			high - zeroPoint, getMaxStores(conv));
+			high - zeroPoint, getMaxStores(op));
 		if (!stores)
 			return failure();
 		FailureOr<Value> quantized =
 			splitAfter(requant->getResult(), rewriter);
 		if (failed(quantized))
 			return failure();
-		requant = matchRequant(conv); // The split rebuilt the generic.
+		requant = matchRequant(op); // The split rebuilt the generic.
 
-		SmallVector<Operation *> chain = {conv};
+		SmallVector<Operation *> chain = {op};
 		while (chain.back()->getResult(0) != *quantized)
 			chain.push_back(*chain.back()->getResult(0).user_begin());
-		Location loc = conv.getLoc();
+		Location loc = op.getLoc();
 		rewriter.setInsertionPointAfterValue(*quantized);
 		SmallVector<Value> results;
 		for (const ShiftedStore &store : *stores) {
 			IRMapping map;
-			Value init = conv.getDpsInits()[0];
+			Value init = op.getDpsInits()[0];
 			Value start = rewriter.create<arith::ConstantOp>(
 				loc, rewriter.getI32IntegerAttr(store.biasShift));
 			Value empty = init.getDefiningOp<linalg::FillOp>().getOutputs()[0];
@@ -1488,10 +1507,10 @@ struct SplitZeroPointPattern final : OpRewritePattern<linalg::GenericOp> {
 			};
 			Value zero = constant(0), min = constant(-128), max = constant(127);
 			Value scale = constant(store.scale), one = constant(1);
-			for (Operation *op : chain)
-				rewriter.clone(*op, map);
-			auto setConstant = [&](Operation *op, Value value) {
-				map.lookup(op->getResult(0)).getDefiningOp()->setOperand(1, value);
+			for (Operation *step : chain)
+				rewriter.clone(*step, map);
+			auto setConstant = [&](Operation *step, Value value) {
+				map.lookup(step->getResult(0)).getDefiningOp()->setOperand(1, value);
 			};
 			setConstant(requant->mul, scale);
 			if (requant->div)
@@ -1499,7 +1518,9 @@ struct SplitZeroPointPattern final : OpRewritePattern<linalg::GenericOp> {
 			setConstant(requant->add, zero);
 			setConstant(requant->max, min);
 			setConstant(requant->min, max);
-			results.push_back(map.lookup(*quantized));
+			// Combining the stores must not fuse into the dispatch of one of them.
+			results.push_back(rewriter.create<IREE::TensorExt::ComputeBarrierStartOp>(
+				loc, map.lookup(*quantized)));
 		}
 
 		auto type = cast<RankedTensorType>(quantized->getType());
@@ -2124,7 +2145,7 @@ struct GemminiPreprocessPass final
 		if (failed(applyPatternsGreedily(getOperation(), std::move(stores))))
 			return signalPassFailure();
 		RewritePatternSet splits(&getContext());
-		splits.add<SplitZeroPointPattern, EndConvDispatchAtStorePattern>(
+		splits.add<SplitInexactStorePattern, EndConvDispatchAtStorePattern>(
 			&getContext());
 		if (failed(applyPatternsGreedily(getOperation(), std::move(splits))))
 			return signalPassFailure();
@@ -2152,6 +2173,12 @@ struct GemminiPreprocessPass final
 				applyPatternsGreedily(getOperation(), std::move(patterns)))) {
 			return signalPassFailure();
 		}
+		// The patterns above turn 1x1 convolutions and other ops into matmuls.
+		RewritePatternSet matmulSplits(&getContext());
+		matmulSplits.add<SplitInexactStorePattern>(&getContext());
+		if (failed(
+				applyPatternsGreedily(getOperation(), std::move(matmulSplits))))
+			return signalPassFailure();
 		RewritePatternSet tables(&getContext());
 		populateInt8TablePatterns(tables);
 		tables.add<FlattenInt8SumPattern>(&getContext());

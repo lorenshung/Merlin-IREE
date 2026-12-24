@@ -35,16 +35,18 @@ A fresh clone of the first pull request, with both patches, built in 15 minutes.
 - A convolution without a bias, or with a requantization that multiplies by one scale and never divides, now runs in Gemmini's convolution loop.
 - ReLU after an int8 convolution. Gemmini's convolution loop now runs every common way to write it: `maxsi`, any `cmpi` or `cmpf` with `select`, a clip that starts at 0, a max before requantization, and an fp32 ReLU between two quantizations. Only `x > 0 ? x : 0` matched before.
 - Steps after the convolution. ReLU6, leaky ReLU, a shortcut addition and a rescale now run as their own dispatch, so the convolution keeps the fast loop.
-- Zero points after an int8 convolution. Gemmini cannot add a zero point after it rounds. The compiler now runs the convolution loop once per part of the output range, with a shifted bias, and sums table lookups on Rocket. It uses a shift only if every rounding boundary matches the model's own f32 multiply and divide. When no set of up to 8 shifts does, the convolution stays on the matmul path. That is about 12% of scales below 0.001 with a zero point of -128 or 127, and under 1% of scales from 0.001 to 0.1. Clip bounds other than -128 and 127 work the same way.
+- Zero points after an int8 convolution or matmul. Gemmini cannot add a zero point after it rounds. The compiler now runs the operation once per part of the output range, with a shifted bias, and sums table lookups on Rocket. It picks each shift by comparing every rounding boundary with the model's own f32 multiply and divide, so the result is exact. It never picks two stores with the same shift and different scales, because IREE merges their convolutions and the merged one runs on Rocket. Clip bounds other than -128 and 127 work the same way. The compiler stops when the extra stores would cost more than Rocket does. For a 3x3x16 kernel the limit is 14 stores, and under 0.1% of scales from 0.0001 to 0.001 need more.
+- Exact scales. A model multiplies by one scale and divides by another, and Gemmini has a single scale. The two can round differently for a few accumulator values when the scale is below 0.001. The compiler now uses a single scale only if it matches at every rounding boundary, and tries the 4 nearest f32 values on each side. If none matches, it uses shifted stores. All of ResNet's scales already matched.
+- A matmul whose requantization multiplies by one scale and never divides now stores int8 from Gemmini. Before, Rocket requantized it.
 - Int8 steps on their own. A rescale, a ReLU with a new scale or a cap on a ReLU becomes one pass through Gemmini's accumulator, with one scale on the load and one on the store. The compiler checks all 256 inputs first. Any other step that maps one i8 to one i8, such as leaky ReLU, becomes a 256-entry table.
-- Gemmini's convolution loop dropped a nonzero starting value of the accumulator. It is now added to the bias.
+- A constant, nonzero starting value of the accumulator is now added to the bias, for convolutions and matmuls. The convolution loop used to drop it.
 - Two kinds of int8 convolution gave wrong results and now give correct ones: a bias that varies per pixel, and a kernel that is not square. October's plugin has the same code. None of the three models or the kernels uses either.
 - Fp32 convolutions also become a matmul over gathered windows, which stay on Rocket. This is SmolVLA's patch embedding.
 - Batch matmul. An int8 `linalg.batch_matmul` splits into one matmul per batch.
 - Int8 sums. Elementwise add, subtract, negate, scale and ReLU run through the accumulator. Sums and average pools become a matmul with a constant count matrix.
 - Requantization. f64 scale constants fold to f32, a fused bias add is split back out, and epilogues write in place.
 - A zero fill is no longer loaded as a bias, and no longer written before Gemmini overwrites the output.
-- ResNet's shortcut additions look up a table of all 65,536 int8 results. The compiler fills it with the same f32 operations, so the output does not change.
+- An addition of two scaled int8 values no longer uses f32 math on Rocket. After a matmul with at least 65,536 outputs, such as ResNet's shortcuts, it looks up a table of all 65,536 results. Otherwise it becomes two 256-entry tables, an integer add and a shift. The compiler checks all 65,536 pairs first. About 4% of random scales fail that check and keep f32 math.
 - Convolution windows and zero padding are copied as 8-byte words.
 - Constant fp32 weights at least 256 columns wide are stored by output column.
 - Padded i8 maxpool stays in i8.
@@ -85,6 +87,23 @@ U250 cycles for one call on 8,192 outputs. "Before" is the build without shifted
 | Rescale alone | 622,732 | 4,425 |
 | Leaky ReLU alone, in f32 | 698,400 | 62,878 |
 
+## Cycles for exact scales and shortcut additions
+
+U250 cycles. "Before" is the third pull request. The convolutions and matmuls have 8,192 outputs, and the convolutions are the same size as above.
+
+| Case | Before | After |
+|---|---|---|
+| Convolution, zero point -128, scale with no shifts found before | 855,838 | 272,245 |
+| Convolution, zero point -128, two stores merged before | 16,950,615 | 169,784 |
+| Matmul, zero point 3 | 777,017 | 190,658 |
+| Matmul, zero point -100, no bias | 461,100 | 105,983 |
+| Convolution and shortcut addition | 621,898 | 119,506 |
+| Convolution and shortcut addition, each input rescaled | 621,202 | 117,716 |
+| Addition of two scaled inputs, 65,536 outputs | 5,718,763 | 1,492,146 |
+| ResNet-50 | 328,164,871 | 321,242,571 |
+
+ResNet's output is bit-identical. Only its last shortcut addition compiles to different code. TinyLlama, SmolVLA and every kernel compile to the same code as before.
+
 ## Checks
 
 - 24 of 24 canonical kernels match NumPy bit for bit on F2.
@@ -92,9 +111,10 @@ U250 cycles for one call on 8,192 outputs. "Before" is the build without shifted
 - 32 of 32 elementwise, sum and pool kernels match on F2 with the latest build.
 - ResNet and TinyLlama outputs are bit-identical before and after the latest speedups.
 - 8 convolution endings, 7 shapes, 14 ReLU spellings, 7 plain variants, 10 zero points and 10 int8 steps match NumPy bit for bit on Spike with the latest build. They are in `scripts/models/` under `tails`, `shapes`, `relu`, `plain`, `zp` and `steps`. All of them also match on the U250. The shapes and plain variants ran there with an earlier build.
-- Two of the zero point cases cover every accumulator value in the output range. `scripts/models/zp/stress.cpp` simulates 9,000 random scales and zero points. None of its 151 million accumulator values came out wrong.
+- `exact` has 13 cases aimed at the accumulator values where one combined scale rounds differently. The build before this change gets 6 of them wrong. `sums` runs 10 kinds of addition over all 65,536 pairs. Both match on Spike and on the U250.
+- `scripts/models/zp/stress.cpp` simulates 36,000 random scales at every accumulator value near a rounding boundary. None of its 139 million results is wrong. One combined scale gets 30,948 of them wrong.
 - The convolution and cleanup changes leave the generated assembly the same for all three models and for every kernel except `nconv_28_128_nobias_B`, which now uses the convolution loop.
-- 28 of 29 plugin lit tests pass. `translate-to-llvmir` needs `mlir-translate`, which is not installed, and fails the same way on October's build.
+- 30 of 30 plugin lit tests pass. `translate-to-llvmir` had never run. Its input did not parse, and `mlir-translate` does not know the Gemmini dialect. It now translates through `iree-opt` and the plugin.
 - TinyLlama and SmolVLA miss the 0.001 tolerance against PyTorch, and so does IREE on x86 without Gemmini. [F2.md](F2.md) has the details.
 
 ## Not done

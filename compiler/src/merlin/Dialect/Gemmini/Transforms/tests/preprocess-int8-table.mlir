@@ -175,3 +175,51 @@ func.func @cap_after_relu(%x: tensor<16x32xi8>) -> tensor<16x32xi8> {
   } -> tensor<16x32xi8>
   return %c : tensor<16x32xi8>
 }
+
+// -----
+
+#id = affine_map<(a,b)->(a,b)>
+#column = affine_map<(a,b)->(b)>
+#row = affine_map<(a)->(a)>
+
+// The dequantized operands sit in generics of their own, and one is broadcast.
+// CHECK-LABEL: func.func @shortcut
+//   CHECK-DAG:   arith.constant dense<{{.*}}> : tensor<256xi32>
+//   CHECK-DAG:   arith.constant dense<{{.*}}> : tensor<256xi32>
+//       CHECK:   linalg.generic {{.*}} ins(%{{.*}}, %{{.*}} : tensor<16x32xi8>, tensor<32xi8>)
+//   CHECK-NOT:     arith.divf
+//       CHECK:     arith.shrsi
+//       CHECK:   return
+func.func @shortcut(%x: tensor<16x32xi8>, %y: tensor<32xi8>) -> tensor<16x32xi8> {
+  %sx = arith.constant 0.5 : f32
+  %sy = arith.constant 0.25 : f32
+  %so = arith.constant 0.75 : f32
+  %low = arith.constant -128.0 : f32
+  %high = arith.constant 127.0 : f32
+  %ex = tensor.empty() : tensor<16x32xf32>
+  %ey = tensor.empty() : tensor<32xf32>
+  %e = tensor.empty() : tensor<16x32xi8>
+  %fx = linalg.generic {indexing_maps = [#id, #id], iterator_types = ["parallel", "parallel"]} ins(%x : tensor<16x32xi8>) outs(%ex : tensor<16x32xf32>) {
+  ^bb0(%a: i8, %o: f32):
+    %1 = arith.sitofp %a : i8 to f32
+    %2 = arith.mulf %1, %sx : f32
+    linalg.yield %2 : f32
+  } -> tensor<16x32xf32>
+  %fy = linalg.generic {indexing_maps = [#row, #row], iterator_types = ["parallel"]} ins(%y : tensor<32xi8>) outs(%ey : tensor<32xf32>) {
+  ^bb0(%a: i8, %o: f32):
+    %1 = arith.sitofp %a : i8 to f32
+    %2 = arith.mulf %1, %sy : f32
+    linalg.yield %2 : f32
+  } -> tensor<32xf32>
+  %r = linalg.generic {indexing_maps = [#id, #column, #id], iterator_types = ["parallel", "parallel"]} ins(%fx, %fy : tensor<16x32xf32>, tensor<32xf32>) outs(%e : tensor<16x32xi8>) {
+  ^bb0(%a: f32, %b: f32, %o: i8):
+    %1 = arith.addf %a, %b : f32
+    %2 = arith.divf %1, %so : f32
+    %3 = math.roundeven %2 : f32
+    %4 = arith.maximumf %3, %low : f32
+    %5 = arith.minimumf %4, %high : f32
+    %6 = arith.fptosi %5 : f32 to i8
+    linalg.yield %6 : i8
+  } -> tensor<16x32xi8>
+  return %r : tensor<16x32xi8>
+}

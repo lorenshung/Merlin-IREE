@@ -1,5 +1,7 @@
 #include "compiler/src/merlin/Dialect/Gemmini/Transforms/ConvLoop.h"
 
+#include "compiler/src/merlin/Dialect/Gemmini/Transforms/ExactStore.h"
+
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
@@ -149,8 +151,13 @@ std::optional<Int8Requant> matchAnyInt8Requant(Value value) {
 std::optional<Int8Requant> matchInt8Requant(Value value) {
 	std::optional<Int8Requant> requant = matchAnyInt8Requant(value);
 	if (!requant || requant->zeroPoint != 0.0 || requant->low != -128.0 ||
-		requant->high != 127.0)
+		requant->high != 127.0 || !requant->mul.getType().isF32())
 		return std::nullopt;
+	std::optional<float> scale =
+		fitStoreScale(requant->scaleIn, requant->scaleOut);
+	if (!scale)
+		return std::nullopt;
+	requant->storeScale = *scale;
 	return requant;
 }
 
@@ -236,7 +243,7 @@ std::optional<ConvStore> matchConvStore(Value biased) {
 			break;
 		stored = followIntoConsumer(next);
 	}
-	return ConvStore{requant->scaleIn, requant->scaleOut, relu, stored};
+	return ConvStore{requant->storeScale, relu, stored};
 }
 
 static bool isElementwise(Operation *op) {
