@@ -55,9 +55,9 @@ std::optional<ConvStore> matchConvStore(Value biased);
 /// only consumer, looking through reshapes. Null if there is none.
 Value getElementwiseUse(Value tensor);
 
-/// Whether `quant` requantizes the i8 value `source` with no scale, which returns
-/// it unchanged.
-bool isIdentityRequant(arith::FPToSIOp quant, Value source);
+/// The i8 value that `quant` requantizes with no scale, which returns it
+/// unchanged. Null if it does anything else.
+Value getIdentityRequantSource(arith::FPToSIOp quant);
 
 /// Returns x when `value` is x > 0 ? x : 0, and null otherwise.
 Value matchReluSource(Value value);

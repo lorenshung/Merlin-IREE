@@ -1308,21 +1308,15 @@ struct FlattenPointwiseConvToMatmulPattern final
 		bindDims(rewriter.getContext(), h, w, f, c);
 		SmallVector<AffineMap> maps = conv.getIndexingMapsArray();
 		AffineMap featMap = maps[0], weightMap = maps[1];
-		auto getStride = [](AffineExpr expr, AffineExpr dim) -> int64_t {
-			if (expr == dim)
-				return 1;
-			auto mul = dyn_cast<AffineBinaryOpExpr>(expr);
-			if (!mul || mul.getKind() != AffineExprKind::Mul ||
-				mul.getLHS() != dim)
-				return 0;
-			auto factor = dyn_cast<AffineConstantExpr>(mul.getRHS());
-			return factor ? factor.getValue() : 0;
-		};
-		int64_t strideH = getStride(featMap.getResult(0), h);
-		int64_t strideW = getStride(featMap.getResult(1), w);
+		SmallVector<int64_t> origin = featMap.compose({0, 0, 0, 0});
+		int64_t strideH = featMap.compose({1, 0, 0, 0})[0] - origin[0];
+		int64_t strideW = featMap.compose({0, 1, 0, 0})[1] - origin[1];
 		bool weightIsFC = weightMap.getResult(0) == f && weightMap.getResult(1) == c;
 		bool weightIsCF = weightMap.getResult(0) == c && weightMap.getResult(1) == f;
-		if (strideH <= 0 || strideW <= 0 || featMap.getResult(2) != c ||
+		if (strideH <= 0 || strideW <= 0 ||
+			featMap !=
+				AffineMap::get(4, 0, {h * strideH, w * strideW, c},
+					rewriter.getContext()) ||
 			(!weightIsFC && !weightIsCF) ||
 			maps[2] != AffineMap::get(4, 0, {h, w, f}, rewriter.getContext()) ||
 			!isMulAccBody(conv))
@@ -1370,7 +1364,6 @@ struct FlattenPointwiseConvToMatmulPattern final
 			conv, outType, product, pixels);
 		return success();
 	}
-
 };
 
 // IREE fuses a broadcast into the addition that reads it.

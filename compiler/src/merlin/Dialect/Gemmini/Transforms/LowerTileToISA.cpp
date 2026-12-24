@@ -62,17 +62,10 @@ struct FoldIdentityRequant final : OpRewritePattern<arith::FPToSIOp> {
 
 	LogicalResult matchAndRewrite(
 		arith::FPToSIOp op, PatternRewriter &rewriter) const override {
-		auto minF = op.getIn().getDefiningOp<arith::MinimumFOp>();
-		auto maxF = minF ? minF.getLhs().getDefiningOp<arith::MaximumFOp>()
-						 : nullptr;
-		auto add = maxF ? maxF.getLhs().getDefiningOp<arith::AddFOp>() : nullptr;
-		auto round =
-			add ? add.getLhs().getDefiningOp<math::RoundEvenOp>() : nullptr;
-		auto cast =
-			round ? round.getOperand().getDefiningOp<arith::SIToFPOp>() : nullptr;
-		if (!cast || !isIdentityRequant(op, cast.getIn()))
+		Value source = getIdentityRequantSource(op);
+		if (!source)
 			return failure();
-		rewriter.replaceOp(op, cast.getIn());
+		rewriter.replaceOp(op, source);
 		return success();
 	}
 };
@@ -1511,6 +1504,18 @@ static LogicalResult makeFoldOperandsAvailable(
   return success();
 }
 
+// The epilogue's own output when Gemmini can write there first, and otherwise a
+// stack buffer.
+static Value getInt8Destination(linalg::GenericOp epilogue, Value acc,
+	MemRefType accType, linalg::MatmulOp matmul, PatternRewriter &rewriter) {
+	Value inPlace = getInPlaceEpilogueBuffer(epilogue, acc, accType);
+	if (inPlace &&
+		succeeded(makeFoldOperandsAvailable(ValueRange{inPlace}, matmul, rewriter)))
+		return inPlace;
+	return rewriter.create<memref::AllocaOp>(matmul.getLoc(),
+		MemRefType::get(accType.getShape(), rewriter.getIntegerType(8)));
+}
+
 // Gemmini replays a one-row D across every output row.
 static Value getBiasOperand(Value bias, bool &repeatingBias, Location loc,
 	PatternRewriter &rewriter) {
@@ -1767,16 +1772,8 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
               chainedFold.reset();
 			if (chainedFold.has_value()) {
 				auto destTy = cast<MemRefType>(out.getType());
-				auto i8MemTy = MemRefType::get(
-					destTy.getShape(), rewriter.getIntegerType(8));
-				Value inPlace = getInPlaceEpilogueBuffer(chainedFold->rescaleOp,
-					chainedFold->rescaleOp.getDpsInputs()[0], destTy);
-				if (inPlace && failed(makeFoldOperandsAvailable(
-								   ValueRange{inPlace}, op, rewriter)))
-					inPlace = nullptr;
-				cArray = inPlace
-					? inPlace
-					: rewriter.create<memref::AllocaOp>(loc, i8MemTy).getResult();
+				cArray = getInt8Destination(chainedFold->rescaleOp,
+					chainedFold->rescaleOp.getDpsInputs()[0], destTy, op, rewriter);
 				accScale = llvm::APFloat(chainedFold->accScale);
 				fullCFinal = false;
 				if (chainedFold->biasAddOp) {
@@ -1798,19 +1795,10 @@ struct LowerBufferizedLinalgMatmulToTileMatmul final
                   headSplit.reset();
 				if (headSplit.has_value()) {
 					auto destTy = cast<MemRefType>(out.getType());
-					auto i8MemTy = MemRefType::get(
-						destTy.getShape(), rewriter.getIntegerType(8));
-					Value inPlace = getInPlaceEpilogueBuffer(headSplit->chainedOp,
+					cArray = getInt8Destination(headSplit->chainedOp,
 						headSplit->chainedOp
 							.getDpsInputs()[headSplit->sourceInputIndex],
-						destTy);
-					if (inPlace && failed(makeFoldOperandsAvailable(
-									   ValueRange{inPlace}, op, rewriter)))
-						inPlace = nullptr;
-					cArray = inPlace
-						? inPlace
-						: rewriter.create<memref::AllocaOp>(loc, i8MemTy)
-							  .getResult();
+						destTy, op, rewriter);
 					accScale = llvm::APFloat(headSplit->accScale);
 					fullCFinal = false;
 					if (headSplit->biasAddOp) {

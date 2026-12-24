@@ -136,27 +136,21 @@ std::optional<Int8Requant> matchInt8Requant(Value value) {
 	return requant;
 }
 
-bool isIdentityRequant(arith::FPToSIOp quant, Value source) {
-	auto isConstant = [](Value value, double expected) {
-		FloatAttr attr;
-		return matchPattern(value, m_Constant(&attr)) &&
-			attr.getValueAsDouble() == expected;
-	};
+Value getIdentityRequantSource(arith::FPToSIOp quant) {
 	auto minF = quant.getIn().getDefiningOp<arith::MinimumFOp>();
-	if (!minF || !isConstant(minF.getRhs(), 127.0))
-		return false;
-	auto maxF = minF.getLhs().getDefiningOp<arith::MaximumFOp>();
-	if (!maxF || !isConstant(maxF.getRhs(), -128.0))
-		return false;
-	auto add = maxF.getLhs().getDefiningOp<arith::AddFOp>();
-	if (!add || !isConstant(add.getRhs(), 0.0))
-		return false;
-	auto round = add.getLhs().getDefiningOp<math::RoundEvenOp>();
-	if (!round)
-		return false;
-	auto cast = round.getOperand().getDefiningOp<arith::SIToFPOp>();
-	return cast && cast.getIn() == source && source.getType().isInteger(8) &&
-		quant.getType().isInteger(8);
+	auto maxF =
+		minF ? minF.getLhs().getDefiningOp<arith::MaximumFOp>() : nullptr;
+	auto add = maxF ? maxF.getLhs().getDefiningOp<arith::AddFOp>() : nullptr;
+	auto round = add ? add.getLhs().getDefiningOp<math::RoundEvenOp>() : nullptr;
+	auto cast =
+		round ? round.getOperand().getDefiningOp<arith::SIToFPOp>() : nullptr;
+	if (!cast || !cast.getIn().getType().isInteger(8) ||
+		!quant.getType().isInteger(8) ||
+		getFloatConstant(minF.getRhs()) != 127.0 ||
+		getFloatConstant(maxF.getRhs()) != -128.0 ||
+		getFloatConstant(add.getRhs()) != 0.0)
+		return nullptr;
+	return cast.getIn();
 }
 
 Value matchReluSource(Value value) {
@@ -191,7 +185,7 @@ static Value getIdentityRequant(Value source) {
 		value = (*value.user_begin())->getResult(0);
 	}
 	auto quant = value.getDefiningOp<arith::FPToSIOp>();
-	return quant && isIdentityRequant(quant, source) ? value : nullptr;
+	return quant && getIdentityRequantSource(quant) == source ? value : nullptr;
 }
 
 // IREE moves a dequantization into the dispatch that reads it, unless that
