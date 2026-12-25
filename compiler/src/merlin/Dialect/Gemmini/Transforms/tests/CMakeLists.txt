@@ -12,7 +12,7 @@ iree_lit_test_suite(
   "preprocess-conv-batch-matmul.mlir"
   "preprocess-batch-matmul.mlir"
   "batch-matmul-loop.mlir"
-  "loop-ws-tile-lines.mlir"
+  "loop-ws-tile-cost.mlir"
   "preprocess-pointwise-conv.mlir"
   "preprocess-sum.mlir"
   "int8-sum.mlir"

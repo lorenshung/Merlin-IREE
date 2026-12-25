@@ -8,7 +8,7 @@ IREEC=${IREEC:-$W/cbuild/tools/iree-compile}
 [ "$IREEC" = "$W/cbuild/tools/iree-compile" ] && export LD_LIBRARY_PATH=$W/cbuild/lib
 [ -n "${IREELIB:-}" ] && export LD_LIBRARY_PATH=$IREELIB  # env.sh points at October's library
 exec nice -n 10 "$IREEC" "$IN" \
-  --iree-hal-target-device=local --iree-hal-local-target-device-backends=llvm-cpu --iree-execution-model=async-internal \
+  --iree-hal-target-device=local --iree-hal-local-target-device-backends=llvm-cpu --iree-execution-model=${EXEC:-async-internal} \
   --iree-opt-data-tiling=false --iree-dispatch-creation-data-tiling=false \
   --iree-llvmcpu-enable-ukernels=none --iree-llvmcpu-link-ukernel-bitcode=false --iree-llvmcpu-number-of-threads=8 \
   $PREC \

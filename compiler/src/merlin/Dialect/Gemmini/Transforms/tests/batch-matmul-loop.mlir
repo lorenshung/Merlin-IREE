@@ -69,3 +69,27 @@ func.func @keep_fences_around_stores(%lhs: memref<32x16x64xi8>, %rhs: memref<32x
   }
   return
 }
+
+// -----
+
+// Each matmul keeps B in one scratchpad half for all of its tiles. The fence
+// stops the next matmul from loading its B there too early.
+// CHECK-LABEL: func.func @fence_each_pinned_matmul
+//       CHECK:   scf.for
+//       CHECK:     llvm.inline_asm {{.*}}"fence"
+// CHECK-COUNT-6:   gemmini.intr.loop_ws %
+//       CHECK:     llvm.inline_asm {{.*}}"fence"
+//       CHECK:   }
+func.func @fence_each_pinned_matmul(%lhs: memref<2x128x256xi8>, %rhs: memref<2x256x128xi8>, %out: memref<2x128x128xi32>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %none = memref.alloca() : memref<0x0xi32>
+  scf.for %i = %c0 to %c2 step %c1 {
+    %a = memref.subview %lhs[%i, 0, 0] [1, 128, 256] [1, 1, 1] : memref<2x128x256xi8> to memref<128x256xi8, strided<[256, 1], offset: ?>>
+    %b = memref.subview %rhs[%i, 0, 0] [1, 256, 128] [1, 1, 1] : memref<2x256x128xi8> to memref<256x128xi8, strided<[128, 1], offset: ?>>
+    %c = memref.subview %out[%i, 0, 0] [1, 128, 128] [1, 1, 1] : memref<2x128x128xi32> to memref<128x128xi32, strided<[128, 1], offset: ?>>
+    gemmini.tile_matmul %a, %b, %c, %none {aScaleFactor = 1.0 : f32, bScaleFactor = 1.0 : f32, dScaleFactor = 1.0 : f32, act = 0 : i64, accScale = 1.0 : f32, bertScale = 0.0 : f32, dataflow = 1 : i64, fullC = true} : memref<128x256xi8, strided<[256, 1], offset: ?>>, memref<256x128xi8, strided<[128, 1], offset: ?>>, memref<128x128xi32, strided<[128, 1], offset: ?>>, memref<0x0xi32>
+  }
+  return
+}

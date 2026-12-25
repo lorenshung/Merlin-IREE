@@ -1954,6 +1954,132 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 		return (I * J) * dim;
 	}
 
+	struct LoopWsMatmul {
+		size_t dimI, dimJ, dimK;
+		// Bytes between rows of A and B, and of C and D.
+		size_t strideA, strideB, strideC;
+		size_t sizeOfC;
+		bool aTranspose, bTranspose, hasBias, inLoop;
+	};
+
+	// Memory requests for `count` rows of `bytes` bytes, which start `offset`
+	// bytes into rows `stride` apart. Gemmini splits a row every 64 bytes, and a
+	// request cannot cross a 64-byte line.
+	static size_t loadRequests(
+		size_t count, size_t bytes, size_t offset, size_t stride) {
+		if (offset % 64 == 0 && stride % 64 == 0)
+			return count * llvm::divideCeil(bytes, 64);
+		return count * (bytes / 64 * 2 + (bytes % 64 != 0));
+	}
+
+	// Estimated cycles of a LOOP_WS matmul with tiles of I x J x K blocks. The
+	// weights were fitted to 240 tiles of 21 matmuls on a U250, where the tile
+	// they rank first is within 2% of the fastest one.
+	double loopWsCycles(
+		const LoopWsMatmul &op, size_t I, size_t J, size_t K) const {
+		const double load = 7, store = 10, newRow = 2, sharedBank = 1.1,
+					 tileStart = 250;
+		const size_t tileI = I * dim, tileJ = J * dim, tileK = K * dim;
+		const size_t numI = llvm::divideCeil(op.dimI, tileI);
+		const size_t numJ = llvm::divideCeil(op.dimJ, tileJ);
+		const size_t numK = llvm::divideCeil(op.dimK, tileK);
+		// tiledMatmulOuterLoopWs loads an operand once when it has at most two
+		// tiles.
+		const bool keepA = numI * numK <= 2, keepB = numJ * numK <= 2;
+		// A grows from the bottom of half the scratchpad and B from the top. Banks
+		// have one port, so a bank that holds both slows the array down.
+		const bool sharesBank = std::max(I, J) * tileK >
+			static_cast<size_t>(BANK_NUM * bankRows / 4);
+
+		auto loadCycles = [&](size_t rows, size_t cols, size_t col,
+							  size_t numCols, size_t stride) {
+			return load *
+				loadRequests(rows, cols * sizeOfElemT, col * sizeOfElemT, stride) +
+				(cols < numCols ? newRow * rows : 0);
+		};
+		double cycles = 0, lastCompute = 0, lastStore = 0;
+		for (size_t i = 0; i < op.dimI; i += tileI) {
+			const size_t rows = std::min(tileI, op.dimI - i);
+			for (size_t j = 0; j < op.dimJ; j += tileJ) {
+				const size_t cols = std::min(tileJ, op.dimJ - j);
+				const size_t colBlocks = llvm::divideCeil(cols, dim);
+				for (size_t k = 0; k < op.dimK; k += tileK) {
+					const size_t depth = std::min(tileK, op.dimK - k);
+					double loads = 0, stores = 0;
+					if (!keepA || j == 0)
+						loads += op.aTranspose
+							? loadCycles(depth, rows, i, op.dimI, op.strideA)
+							: loadCycles(rows, depth, k, op.dimK, op.strideA);
+					if (!keepB || i == 0)
+						loads += op.bTranspose
+							? loadCycles(cols, depth, k, op.dimK, op.strideB)
+							: loadCycles(depth, cols, j, op.dimJ, op.strideB);
+					if (op.hasBias && k == 0)
+						loads += load * rows * colBlocks;
+					if (k + tileK >= op.dimK)
+						stores = store *
+								loadRequests(rows, cols * op.sizeOfC, j * op.sizeOfC,
+									op.strideC) +
+							(cols < op.dimJ ? newRow * rows : 0);
+					// Gemmini loads a tile while it computes the previous one.
+					cycles += std::max({lastCompute, loads, lastStore});
+					lastCompute = tileStart +
+						llvm::divideCeil(rows, dim) * colBlocks *
+							llvm::divideCeil(depth, dim) * dim *
+							(sharesBank ? sharedBank : 1.0);
+					lastStore = stores;
+				}
+			}
+		}
+		return cycles + lastCompute + lastStore;
+	}
+
+	// The cheapest tile that fits half of the scratchpad and accumulator. Among
+	// tiles within 1% of it, the largest one.
+	std::array<size_t, 3> pickLoopWsTile(const LoopWsMatmul &op) const {
+		const size_t maxI = llvm::divideCeil(op.dimI, dim);
+		const size_t maxJ = llvm::divideCeil(op.dimJ, dim);
+		const size_t maxK = llvm::divideCeil(op.dimK, dim);
+		const size_t accBlocks = accRows / 2 / dim;
+		const size_t spadBlocks = BANK_NUM * bankRows / 2 / dim;
+		// In a loop, whole matmuls overlap each other. Several tiles of one matmul
+		// can need a fence before the next.
+		if (op.inLoop && maxI * maxJ <= accBlocks &&
+			(maxI + maxJ) * maxK <= spadBlocks)
+			return {maxI, maxJ, maxK};
+		SmallVector<std::pair<double, std::array<size_t, 3>>> tiles;
+		for (size_t I = 1; I <= std::min(maxI, accBlocks); ++I) {
+			for (size_t J = 1; J <= std::min(maxJ, accBlocks / I); ++J) {
+				const size_t fitK = std::min(maxK, spadBlocks / (I + J));
+				if (fitK == 0)
+					continue;
+				// The deepest tile, and even splits. Each also rounded to whole
+				// 64-byte lines.
+				const size_t line = std::max<size_t>(1, 64 / (dim * sizeOfElemT));
+				const size_t splits = llvm::divideCeil(maxK, fitK);
+				llvm::SmallSetVector<size_t, 6> depths;
+				depths.insert(fitK);
+				if (fitK > line)
+					depths.insert(fitK / line * line);
+				for (size_t n : {splits, splits + 1}) {
+					const size_t even = llvm::divideCeil(maxK, n);
+					depths.insert(even);
+					if (llvm::alignTo(even, line) <= fitK)
+						depths.insert(llvm::alignTo(even, line));
+				}
+				for (size_t K : depths)
+					tiles.push_back({loopWsCycles(op, I, J, K), {I, J, K}});
+			}
+		}
+		const double best = llvm::min_element(tiles)->first;
+		std::array<size_t, 3> pick = {0, 0, 0};
+		for (auto &[cycles, tile] : tiles)
+			if (cycles <= best * 1.01 &&
+				tile[0] * tile[1] * tile[2] > pick[0] * pick[1] * pick[2])
+				pick = tile;
+		return pick;
+	}
+
   public:
 	using ConvertOpToLLVMPattern<TileMatMulOp>::ConvertOpToLLVMPattern;
 	explicit GemminiTileMatMulLowering(LLVMTypeConverter &typeConverter,
@@ -2129,61 +2255,55 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 				tiledMatmulTotalSpadRows(tileI, tileJ, tileK + 1) <=
 				maxSpadRows;
 		};
-		auto growTile = [&](bool growColumns) {
-			while (true) {
-				// Remaining DIM-units that each axis could still grow toward its
-				// max.
-				const size_t remI = maxI > tileI ? maxI - tileI : 0;
-				const size_t remJ =
-					growColumns && maxJ > tileJ ? maxJ - tileJ : 0;
-				const size_t remK = maxK > tileK ? maxK - tileK : 0;
-				if (remI == 0 && remJ == 0 && remK == 0)
+		while (true) {
+			// Remaining DIM-units that each axis could still grow toward its
+			// max.
+			const size_t remI = maxI > tileI ? maxI - tileI : 0;
+			const size_t remJ = maxJ > tileJ ? maxJ - tileJ : 0;
+			const size_t remK = maxK > tileK ? maxK - tileK : 0;
+			if (remI == 0 && remJ == 0 && remK == 0)
+				break;
+			// Pick the axis with the largest remaining count and try it
+			// first. Ties broken by the static priority I > J > K (matches the
+			// canonical gemmini-rocc-tests preference: amortize MVIN-B across
+			// the outer-M loop).
+			bool grew = false;
+			std::array<std::pair<size_t, int>, 3> order = {
+				{{remI, 0}, {remJ, 1}, {remK, 2}}};
+			std::sort(order.begin(), order.end(),
+				[](const std::pair<size_t, int> &a,
+					const std::pair<size_t, int> &b) {
+					return a.first > b.first;
+				});
+			for (auto &p : order) {
+				if (p.first == 0)
+					continue;
+				if (p.second == 0 && canGrowI()) {
+					tileI++;
+					grew = true;
 					break;
-				// Pick the axis with the largest remaining count and try it
-				// first. Ties broken by the static priority I > J > K (matches the
-				// canonical gemmini-rocc-tests preference: amortize MVIN-B across
-				// the outer-M loop).
-				bool grew = false;
-				std::array<std::pair<size_t, int>, 3> order = {
-					{{remI, 0}, {remJ, 1}, {remK, 2}}};
-				std::sort(order.begin(), order.end(),
-					[](const std::pair<size_t, int> &a,
-						const std::pair<size_t, int> &b) {
-						return a.first > b.first;
-					});
-				for (auto &p : order) {
-					if (p.first == 0)
-						continue;
-					if (p.second == 0 && canGrowI()) {
-						tileI++;
-						grew = true;
-						break;
-					}
-					if (p.second == 1 && canGrowJ()) {
-						tileJ++;
-						grew = true;
-						break;
-					}
-					if (p.second == 2 && canGrowK()) {
-						tileK++;
-						grew = true;
-						break;
-					}
 				}
-				if (!grew)
+				if (p.second == 1 && canGrowJ()) {
+					tileJ++;
+					grew = true;
 					break;
+				}
+				if (p.second == 2 && canGrowK()) {
+					tileK++;
+					grew = true;
+					break;
+				}
 			}
-		};
-		growTile(/*growColumns=*/true);
-		// One Gemmini load request covers at most one 64-byte line, so a tile row
-		// that starts inside a line needs an extra request.
-		const size_t lineBlocks =
-			std::max<size_t>(1, 64 / (dim * sizeOfElemT));
-		const bool hasAlignedRows =
-			!bTranspose && strideB * sizeOfElemT % 64 == 0;
-		if (hasAlignedRows && tileJ < maxJ && tileJ > lineBlocks) {
-			tileJ -= tileJ % lineBlocks;
-			growTile(/*growColumns=*/false);
+			if (!grew)
+				break;
+		}
+		if (useLoopWs && mxFormat < 0 && act != LAYERNORM && act != SOFTMAX) {
+			const size_t sizeOfC = fullC ? sizeOfAccT : sizeOfElemT;
+			const bool hasBias = !llvm::is_contained(dArrayType.getShape(), 0);
+			std::tie(tileI, tileJ, tileK) = std::tuple_cat(pickLoopWsTile({dimI,
+				dimJ, dimK, strideA * sizeOfElemT, strideB * sizeOfElemT,
+				strideC * sizeOfC, sizeOfC, aTranspose, bTranspose, hasBias,
+				tileMatMulOp->getParentOfType<scf::ForOp>() != nullptr}));
 		}
 		// 2026-05-24: tileI=1 hardcode REMOVED for experimentation.
 		// Original comment (kept for context): "spTiledMatmulOs at tileI>1
@@ -4423,6 +4543,8 @@ struct GemminiLegalizeForLLVMExportPass final
 	// Gemmini holds back configuration commands while a LOOP_WS runs, and a
 	// fence waits for it to finish. Matmuls that share one configuration can
 	// overlap when both are issued once, around the loop.
+	// A LOOP_WS that names a scratchpad half needs the fence. The next matmul
+	// would load into that half while this one still computes from it.
 	static void hoistSynchronization(scf::ForOp loop) {
 		SmallVector<Operation *> before, after;
 		bool started = false;
@@ -4430,7 +4552,11 @@ struct GemminiLegalizeForLLVMExportPass final
 			if (isa<LoopWsConfigBoundsIntrOp, LoopWsConfigAddrsABIntrOp,
 					LoopWsConfigAddrsDCIntrOp, LoopWsConfigStridesABIntrOp,
 					LoopWsConfigStridesDCIntrOp, LoopWsIntrOp>(op)) {
-				if (!after.empty())
+				APInt flags;
+				if (!after.empty() ||
+					(isa<LoopWsIntrOp>(op) &&
+						(!matchPattern(op.getOperand(0), m_ConstantInt(&flags)) ||
+							flags.extractBitsAsZExtValue(4, 16) != 0)))
 					return;
 				started = true;
 			} else if (isa<ConfigIntrOp, FlushIntrOp>(op) || isFence(op)) {
