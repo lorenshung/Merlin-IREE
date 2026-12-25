@@ -31,6 +31,73 @@ std::optional<int64_t> getConvLoopStride(linalg::GenericOp conv) {
 	return stride;
 }
 
+bool isMulAccBody(linalg::GenericOp op) {
+	Block &body = op.getRegion().front();
+	auto add = body.getTerminator()->getOperand(0).getDefiningOp<arith::AddIOp>();
+	if (!add)
+		return false;
+	Value other = add.getLhs() == body.getArgument(2) ? add.getRhs()
+		: add.getRhs() == body.getArgument(2)		  ? add.getLhs()
+													  : Value();
+	auto mul = other ? other.getDefiningOp<arith::MulIOp>() : nullptr;
+	if (!mul)
+		return false;
+	auto lhs = mul.getLhs().getDefiningOp<arith::ExtSIOp>();
+	auto rhs = mul.getRhs().getDefiningOp<arith::ExtSIOp>();
+	return lhs && rhs && lhs.getIn() == body.getArgument(0) &&
+		rhs.getIn() == body.getArgument(1);
+}
+
+bool isZeroFilled(Value tensor) {
+	auto fill = tensor.getDefiningOp<linalg::FillOp>();
+	return fill && matchPattern(fill.getInputs()[0], m_Zero());
+}
+
+std::optional<WindowedMatmul> matchWindowedMatmul(linalg::GenericOp op) {
+	unsigned loops = op.getNumLoops(), first = loops - 6;
+	if ((loops != 6 && loops != 7) || op.getNumDpsInputs() != 2 ||
+		op.getNumDpsInits() != 1 || op.getNumParallelLoops() != loops - 3 ||
+		op.hasDynamicShape() || !isMulAccBody(op))
+		return std::nullopt;
+	// IREE removes a loop of size 1, and the op's compilation info with it.
+	if (llvm::is_contained(op.getStaticLoopRanges(), 1))
+		return std::nullopt;
+	Value image = op.getDpsInputs()[0], filter = op.getDpsInputs()[1];
+	if (!getElementTypeOrSelf(image).isInteger(8) ||
+		!getElementTypeOrSelf(filter).isInteger(8) ||
+		!getElementTypeOrSelf(op.getDpsInits()[0]).isInteger(32))
+		return std::nullopt;
+	MLIRContext *ctx = op.getContext();
+	auto dim = [&](unsigned i) { return getAffineDimExpr(first + i, ctx); };
+	SmallVector<AffineExpr> batch;
+	if (first == 1)
+		batch.push_back(getAffineDimExpr(0, ctx));
+	auto map = [&](ArrayRef<AffineExpr> batch, ArrayRef<AffineExpr> rest) {
+		SmallVector<AffineExpr> results(batch);
+		llvm::append_range(results, rest);
+		return AffineMap::get(loops, 0, results, ctx);
+	};
+	SmallVector<AffineMap> maps = op.getIndexingMapsArray();
+	if (maps[0].getNumResults() != first + 3 ||
+		maps[1] != map({}, {dim(3), dim(4), dim(5), dim(2)}) ||
+		maps[2] != map(batch, {dim(0), dim(1), dim(2)}))
+		return std::nullopt;
+	auto step = [&](unsigned loop, unsigned result) {
+		SmallVector<int64_t> at(loops, 0);
+		int64_t origin = maps[0].compose(at)[first + result];
+		at[first + loop] = 1;
+		return maps[0].compose(at)[first + result] - origin;
+	};
+	WindowedMatmul conv{step(0, 0), step(1, 1), step(3, 0)};
+	if (conv.strideH < 1 || conv.strideW < 1 || conv.dilationH < 1 ||
+		maps[0] !=
+			map(batch,
+				{dim(0) * conv.strideH + dim(3) * conv.dilationH,
+					dim(1) * conv.strideW + dim(4), dim(5)}))
+		return std::nullopt;
+	return conv;
+}
+
 bool isPerChannelBias(AffineMap map) {
 	return map.getNumResults() == 1 &&
 		map.getResult(0) ==

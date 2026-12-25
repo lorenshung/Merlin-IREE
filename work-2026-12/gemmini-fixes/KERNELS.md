@@ -1,12 +1,12 @@
 # Kernel cycles and use of Gemmini, October compiler and now
 
-Warm Rocket cycles on the local U250. October's column is one job, the others are one warm call of the final build. All 40 kernels match NumPy bit for bit on the U250 in both setups. [F2.md](F2.md) has the same comparison on AWS F2 for the canonical kernels.
+Warm Rocket cycles on the local U250. October's column is one job, the others are one warm call. All 40 kernels match NumPy bit for bit on the U250 in both setups. [F2.md](F2.md) has the same comparison on AWS F2 for the canonical kernels.
 
 "Use" is the kernel's int8 multiplies divided by its cycles and by 256, the most a 16x16 Gemmini can do per cycle.
 
 No suffix is variant A, raw i32 output. `_B` is variant B, requantized to i8. `res_` adds the i8 shortcut with exact rounding. `nconv_` is a native `linalg.conv_2d` at batch 1.
 
-"Now" uses IREE's default runtime. "Merlin's setup" is what Merlin's harness does: the caller owns the output buffer, nothing prints between calls, and no interpreter runs. It uses `--iree-execution-model=inline-dynamic --output-format=vm-c`. Five of the six `nconv_` kernels are 3% to 9% slower in it, and I have not found out why.
+"Now" uses IREE's default runtime. "Merlin's setup" is what Merlin's harness does: the caller owns the output buffer, nothing prints between calls, and no interpreter runs. It uses `--iree-execution-model=inline-dynamic --output-format=vm-c`. The six `nconv_` kernels take 7% to 10% fewer cycles in it.
 
 | kernel | October | now | gain | October use | use now | now, Merlin's setup |
 |---|---|---|---|---|---|---|
@@ -16,9 +16,9 @@ No suffix is variant A, raw i32 output. `_B` is variant B, requantized to i8. `r
 | gemm_3136_512_128 | 8,659,149 | 883,524 | 9.8x | 9.3% | 90.9% | 839,235 |
 | gemm_3136_128_512 | 26,960,215 | 938,681 | 28.7x | 3.0% | 85.5% | 894,436 |
 | gemm_784_256_1024 | 15,038,199 | 895,737 | 16.8x | 5.3% | 89.6% | 863,193 |
-| conv_56_64 | 117,917,578 | 20,666,746 | 5.7x | 1.5% | 8.7% | 20,598,741 |
-| conv_28_128 | 66,456,535 | 10,631,530 | 6.3x | 2.7% | 17.0% | 10,573,769 |
-| conv_14_256 | 38,957,027 | 6,148,144 | 6.3x | 4.6% | 29.4% | 6,100,905 |
+| conv_56_64 | 117,917,578 | 2,527,524 | 46.7x | 1.5% | 71.5% | 2,485,339 |
+| conv_28_128 | 66,456,535 | 2,410,854 | 27.6x | 2.7% | 74.9% | 2,357,896 |
+| conv_14_256 | 38,957,027 | 3,415,240 | 11.4x | 4.6% | 52.9% | 3,385,406 |
 | att_qk_perhead | 200,408 | 53,442 | 3.8x | 1.0% | 3.8% | 24,119 |
 | att_pv_perhead | 441,821 | 57,274 | 7.7x | 0.5% | 3.6% | 28,861 |
 | att_qk_bmm | 7,192,580 | 50,912 | 141.3x | 0.0% | 4.0% | 22,605 |
@@ -44,14 +44,28 @@ No suffix is variant A, raw i32 output. `_B` is variant B, requantized to i8. `r
 | res_784_128_512 | 59,283,206 | 6,278,226 | 9.4x | 0.3% | 3.2% | 6,263,486 |
 | res_196_256_1024 | 31,809,457 | 3,310,325 | 9.6x | 0.6% | 6.1% | 3,304,632 |
 | res_49_512_2048 | 45,286,351 | 1,865,108 | 24.3x | 0.4% | 10.8% | 1,865,237 |
-| nconv_56_64_B | - | 1,137,994 | - | - | 39.7% | 1,235,358 |
-| nconv_56_64_relu_B | - | 1,126,342 | - | - | 40.1% | 1,226,479 |
-| nconv_28_128_relu_B | - | 848,400 | - | - | 53.2% | 891,027 |
-| nconv_14_256_relu_B | - | 829,457 | - | - | 54.4% | 821,503 |
-| nconv_56_128_s2_relu_B | - | 2,052,566 | - | - | 22.0% | 2,168,250 |
-| nconv_28_128_nobias_B | - | 851,679 | - | - | 53.0% | 877,779 |
+| nconv_56_64_B | - | 602,439 | - | - | 75.0% | 561,409 |
+| nconv_56_64_relu_B | - | 601,224 | - | - | 75.1% | 561,444 |
+| nconv_28_128_relu_B | - | 566,341 | - | - | 79.7% | 523,823 |
+| nconv_14_256_relu_B | - | 565,157 | - | - | 79.9% | 509,059 |
+| nconv_56_128_s2_relu_B | - | 652,473 | - | - | 69.2% | 604,561 |
+| nconv_28_128_nobias_B | - | 567,221 | - | - | 79.6% | 525,483 |
 
-Variant A cannot reach full use on the convolutions, because Gemmini's convolution loop only stores i8. A raw i32 result runs as a matmul over gathered windows, and Rocket gathers them.
+Variant A cannot use Gemmini's convolution loop, which only stores i8. A raw i32 result runs as one matmul per output row and filter row, and Gemmini reads the windows from the image.
+
+The convolution rows are from the pull request that moved their windows and padding to Gemmini. The other rows are from the one before it and compile to the same code.
+
+| kernel | Rocket gathers and pads | Gemmini reads and pads | gain |
+|---|---|---|---|
+| conv_56_64 | 20,666,746 | 2,527,524 | 8.2x |
+| conv_28_128 | 10,631,530 | 2,410,854 | 4.4x |
+| conv_14_256 | 6,148,144 | 3,415,240 | 1.8x |
+| nconv_56_64_B | 1,137,994 | 602,439 | 1.9x |
+| nconv_56_64_relu_B | 1,126,342 | 601,224 | 1.9x |
+| nconv_28_128_relu_B | 848,400 | 566,341 | 1.5x |
+| nconv_14_256_relu_B | 829,457 | 565,157 | 1.5x |
+| nconv_56_128_s2_relu_B | 2,052,566 | 652,473 | 3.1x |
+| nconv_28_128_nobias_B | 851,679 | 567,221 | 1.5x |
 
 ## The attention kernels
 
