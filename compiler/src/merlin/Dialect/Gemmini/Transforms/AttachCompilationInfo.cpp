@@ -374,7 +374,10 @@ struct GemminiAttachCompilationInfoPass final
 				return;
 			}
 			if (auto generic = dyn_cast<linalg::GenericOp>(op)) {
-				if (isStandaloneInt8Sum(generic) || matchInt8MaxPool(generic)) {
+				if (generic->hasAttr(kZeroPadAttr) ||
+					isStandaloneInt8Sum(generic) || matchInt8MaxPool(generic) ||
+					(matchWindowedMatmul(generic) &&
+						isZeroFilled(generic.getDpsInits()[0]))) {
 					setCompilationInfo(op,
 						buildCompilationInfo(
 							&getContext(), pipelineString, kNoWorkgroupTiles));

@@ -1298,23 +1298,6 @@ struct FlattenMatmulLike4DToMatmulPattern final
 	}
 };
 
-static bool isMulAccBody(linalg::GenericOp op) {
-	Block &body = op.getRegion().front();
-	auto add = body.getTerminator()->getOperand(0).getDefiningOp<arith::AddIOp>();
-	if (!add)
-		return false;
-	Value other = add.getLhs() == body.getArgument(2) ? add.getRhs()
-		: add.getRhs() == body.getArgument(2)		  ? add.getLhs()
-													  : Value();
-	auto mul = other ? other.getDefiningOp<arith::MulIOp>() : nullptr;
-	if (!mul)
-		return false;
-	auto lhs = mul.getLhs().getDefiningOp<arith::ExtSIOp>();
-	auto rhs = mul.getRhs().getDefiningOp<arith::ExtSIOp>();
-	return lhs && rhs && lhs.getIn() == body.getArgument(0) &&
-		rhs.getIn() == body.getArgument(1);
-}
-
 static bool isFloatMulAccBody(linalg::GenericOp op) {
 	Block &body = op.getRegion().front();
 	auto add = body.getTerminator()->getOperand(0).getDefiningOp<arith::AddFOp>();
@@ -1633,6 +1616,95 @@ struct EndConvDispatchAtStorePattern final
 	}
 };
 
+static bool mayFoldIntoStore(Value product) {
+	return getElementwiseUse(product) != nullptr;
+}
+
+struct ReadWindowsInPlacePattern final : OpRewritePattern<linalg::MatmulOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::MatmulOp matmul, PatternRewriter &rewriter) const override {
+		if (!matmul.hasPureTensorSemantics() || matmul.hasUserDefinedMaps() ||
+			!isInt8Contraction(matmul) || mayFoldIntoStore(matmul->getResult(0)))
+			return failure();
+		auto flat =
+			matmul.getDpsInputs()[0].getDefiningOp<tensor::CollapseShapeOp>();
+		auto gather =
+			flat ? flat.getSrc().getDefiningOp<linalg::GenericOp>() : nullptr;
+		if (!gather || !isZeroFilled(matmul.getDpsInits()[0]) ||
+			gather.getNumDpsInputs() != 1 || gather.getNumDpsInits() != 1 ||
+			gather.getNumParallelLoops() != gather.getNumLoops() ||
+			gather.getBody()->getTerminator()->getOperand(0) !=
+				gather.getBody()->getArgument(0))
+			return failure();
+		auto windowsType = cast<RankedTensorType>(flat.getSrc().getType());
+		int64_t rank = windowsType.getRank(), pixels = rank - 3;
+		SmallVector<AffineMap> maps = gather.getIndexingMapsArray();
+		if ((rank != 5 && rank != 6) || !windowsType.hasStaticShape() ||
+			!maps[1].isIdentity() ||
+			flat.getReassociationIndices()[0].size() != pixels)
+			return failure();
+
+		MLIRContext *ctx = rewriter.getContext();
+		const unsigned filterLoop = pixels, loopCount = rank + 1;
+		auto loopRange = [&](unsigned begin, unsigned end) {
+			SmallVector<AffineExpr> exprs;
+			for (unsigned i = begin; i < end; ++i)
+				exprs.push_back(getAffineDimExpr(i, ctx));
+			return exprs;
+		};
+		SmallVector<AffineExpr> filterIndices = loopRange(filterLoop + 1, loopCount);
+		filterIndices.push_back(getAffineDimExpr(filterLoop, ctx));
+		AffineMap imageMap = maps[0].shiftDims(/*shift=*/1, /*offset=*/filterLoop);
+		SmallVector<AffineMap> convMaps = {imageMap,
+			AffineMap::get(loopCount, 0, filterIndices, ctx),
+			AffineMap::get(loopCount, 0, loopRange(0, filterLoop + 1), ctx)};
+		SmallVector<utils::IteratorType> loops(
+			pixels + 1, utils::IteratorType::parallel);
+		loops.append(3, utils::IteratorType::reduction);
+
+		Location loc = matmul.getLoc();
+		auto outType = cast<RankedTensorType>(matmul->getResult(0).getType());
+		SmallVector<int64_t> filterShape(
+			windowsType.getShape().drop_front(pixels));
+		filterShape.push_back(outType.getDimSize(1));
+		SmallVector<int64_t> outShape(windowsType.getShape().take_front(pixels));
+		outShape.push_back(outType.getDimSize(1));
+		Value filter = rewriter.create<tensor::ExpandShapeOp>(loc,
+			RankedTensorType::get(filterShape, rewriter.getI8Type()),
+			matmul.getDpsInputs()[1],
+			SmallVector<ReassociationIndices>{{0, 1, 2}, {3}});
+		Value empty = rewriter.create<tensor::EmptyOp>(
+			loc, outShape, rewriter.getI32Type());
+		Value zero = rewriter.create<arith::ConstantOp>(
+			loc, rewriter.getI32IntegerAttr(0));
+		Value zeros =
+			rewriter.create<linalg::FillOp>(loc, zero, empty).getResult(0);
+		auto conv = rewriter.create<linalg::GenericOp>(loc, zeros.getType(),
+			ValueRange{gather.getDpsInputs()[0], filter}, zeros, convMaps, loops,
+			[](OpBuilder &b, Location l, ValueRange args) {
+				Value x = b.create<arith::ExtSIOp>(l, b.getI32Type(), args[0]);
+				Value w = b.create<arith::ExtSIOp>(l, b.getI32Type(), args[1]);
+				Value product = b.create<arith::MulIOp>(l, x, w);
+				b.create<linalg::YieldOp>(
+					l, b.create<arith::AddIOp>(l, args[2], product).getResult());
+			});
+		if (!matchWindowedMatmul(conv)) {
+			for (Value v : {conv.getResult(0), zeros, zero, empty, filter})
+				rewriter.eraseOp(v.getDefiningOp());
+			return failure();
+		}
+		SmallVector<ReassociationIndices> flatPixels(2);
+		for (int64_t i = 0; i < pixels; ++i)
+			flatPixels[0].push_back(i);
+		flatPixels[1].push_back(pixels);
+		rewriter.replaceOpWithNewOp<tensor::CollapseShapeOp>(
+			matmul, outType, conv.getResult(0), flatPixels);
+		return success();
+	}
+};
+
 // An fp32 convolution runs on Rocket and would jump a whole row of filters
 // between multiplies.
 struct GatherConvWindowsToMatmulPattern final
@@ -1665,6 +1737,9 @@ struct GatherConvWindowsToMatmulPattern final
 		bool isFloat = weightType.getElementType().isF32() &&
 			outType.getElementType().isF32() && isFloatMulAccBody(conv);
 		if (!isInt8 && !isFloat)
+			return failure();
+		if (isInt8 && !mayFoldIntoStore(conv.getResult(0)) &&
+			isZeroFilled(conv.getDpsInits()[0]) && matchWindowedMatmul(conv))
 			return failure();
 
 		MLIRContext *ctx = rewriter.getContext();
@@ -2324,15 +2399,78 @@ struct GatherInt8AsWordsPattern final : OpRewritePattern<linalg::GenericOp> {
 	}
 };
 
+static bool padsRowsWithZeros(tensor::PadOp op) {
+	Value fill = op.getConstantPaddingValue();
+	return fill && matchPattern(fill, m_Zero()) && hasWordRows(op.getSource()) &&
+		hasWordRows(op.getResult()) && op.getStaticLow().back() == 0 &&
+		op.getStaticHigh().back() == 0;
+}
+
+struct PadInt8OnGemminiPattern final : OpRewritePattern<tensor::PadOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		tensor::PadOp op, PatternRewriter &rewriter) const override {
+		RankedTensorType type = op.getSourceType(), padded = op.getResultType();
+		int64_t rank = type.getRank(), row = rank - 3, column = rank - 2;
+		if (!padsRowsWithZeros(op) || (rank != 3 && rank != 4) ||
+			llvm::any_of(op.getStaticLow(), ShapedType::isDynamic) ||
+			(rank == 4 && type.getDimSize(0) != padded.getDimSize(0)))
+			return failure();
+		Location loc = op.getLoc();
+		ArrayRef<int64_t> low = op.getStaticLow();
+		Value source = rewriter.create<IREE::TensorExt::ComputeBarrierStartOp>(
+			loc, op.getSource());
+		// One loop over the whole output, because IREE would collapse several and
+		// drop the attributes.
+		Value empty = rewriter.create<tensor::EmptyOp>(
+			loc, padded.getNumElements(), padded.getElementType());
+		auto pad = rewriter.create<linalg::GenericOp>(loc, empty.getType(),
+			ValueRange{}, empty, rewriter.getMultiDimIdentityMap(1),
+			utils::IteratorType::parallel,
+			[&](OpBuilder &b, Location l, ValueRange) {
+				auto index = [&](int64_t v) -> Value {
+					return b.create<arith::ConstantIndexOp>(l, v);
+				};
+				Value inside = b.create<arith::ConstantIntOp>(l, 1, 1);
+				Value rest = b.create<linalg::IndexOp>(l, 0);
+				SmallVector<Value> at(rank);
+				for (int64_t i = rank - 1; i >= 0; --i) {
+					Value size = index(padded.getDimSize(i));
+					Value shifted = b.create<arith::SubIOp>(l,
+						b.create<arith::RemUIOp>(l, rest, size), index(low[i]));
+					rest = b.create<arith::DivUIOp>(l, rest, size);
+					Value fits = b.create<arith::CmpIOp>(l,
+						arith::CmpIPredicate::ult, shifted,
+						index(type.getDimSize(i)));
+					inside = b.create<arith::AndIOp>(l, inside, fits);
+					at[i] = b.create<arith::SelectOp>(l, fits, shifted, index(0));
+				}
+				Value x = b.create<tensor::ExtractOp>(l, source, at);
+				Value zero =
+					b.create<arith::ConstantOp>(l, b.getI8IntegerAttr(0));
+				b.create<linalg::YieldOp>(l,
+					b.create<arith::SelectOp>(l, inside, x, zero).getResult());
+			});
+		pad->setAttr(kZeroPadAttr,
+			rewriter.getDenseI64ArrayAttr({low[row], low[column],
+				padded.getDimSize(row), padded.getDimSize(column)}));
+		Value ended = rewriter.create<IREE::TensorExt::ComputeBarrierEndOp>(
+			loc, pad.getResult(0));
+		SmallVector<ReassociationIndices> all{
+			llvm::to_vector(llvm::seq<int64_t>(rank))};
+		rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(
+			op, padded, ended, all);
+		return success();
+	}
+};
+
 struct PadInt8AsWordsPattern final : OpRewritePattern<tensor::PadOp> {
 	using OpRewritePattern::OpRewritePattern;
 
 	LogicalResult matchAndRewrite(
 		tensor::PadOp op, PatternRewriter &rewriter) const override {
-		Value fill = op.getConstantPaddingValue();
-		if (!fill || !matchPattern(fill, m_Zero()) || !hasWordRows(op.getSource()) ||
-			!hasWordRows(op.getResult()) || op.getStaticLow().back() != 0 ||
-			op.getStaticHigh().back() != 0)
+		if (!padsRowsWithZeros(op))
 			return failure();
 		Location loc = op.getLoc();
 		Value words = castToWords(rewriter, loc, op.getSource());
@@ -2386,8 +2524,8 @@ struct GemminiPreprocessPass final
 		if (failed(applyPatternsGreedily(getOperation(), std::move(stores))))
 			return signalPassFailure();
 		RewritePatternSet splits(&getContext());
-		splits.add<SplitInexactStorePattern, EndConvDispatchAtStorePattern>(
-			&getContext());
+		splits.add<SplitInexactStorePattern, EndConvDispatchAtStorePattern,
+			ReadWindowsInPlacePattern>(&getContext());
 		if (failed(applyPatternsGreedily(getOperation(), std::move(splits))))
 			return signalPassFailure();
 
@@ -2403,7 +2541,7 @@ struct GemminiPreprocessPass final
 			GatherConvWindowsToMatmulPattern, NameBatchMatmulPattern,
 			MergeUnrolledBatchMatmulPattern, SplitBatchMatmulPattern,
 			SumToMatmulPattern, FlattenInt8SumPattern,
-			TransposeFloatWeightsPattern, GatherInt8AsWordsPattern, PadInt8AsWordsPattern,
+			TransposeFloatWeightsPattern, GatherInt8AsWordsPattern,
 			ConvertDequantMaxPoolQuantPattern, StorePoolChannelsLastPattern,
 			FoldF32BiasQDQIntoI32MatmulPattern, SinkExpandPastI32QDQPattern,
 			MaterializeBTransposeAsLinalgTransposePattern,
@@ -2423,6 +2561,11 @@ struct GemminiPreprocessPass final
 		populateInt8TablePatterns(tables);
 		tables.add<FlattenInt8SumPattern>(&getContext());
 		if (failed(applyPatternsGreedily(getOperation(), std::move(tables))))
+			return signalPassFailure();
+		RewritePatternSet pads(&getContext());
+		pads.add<PadInt8OnGemminiPattern>(&getContext(), /*benefit=*/2);
+		pads.add<PadInt8AsWordsPattern>(&getContext());
+		if (failed(applyPatternsGreedily(getOperation(), std::move(pads))))
 			signalPassFailure();
 	}
 };

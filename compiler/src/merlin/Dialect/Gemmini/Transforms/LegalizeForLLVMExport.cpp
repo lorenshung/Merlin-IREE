@@ -93,6 +93,9 @@ scale_t_bits scale_t_to_scale_t_bits(scale_t x) {
 // libgemmini synchronization primitive is the unqualified `fence` instruction
 // (`fence iorw, iorw`). The narrower LLVM fence allowed a CPU epilogue in the
 // same dispatch to read an MVOUT destination before Gemmini completed it.
+constexpr double kLoadRequestCycles = 7, kStoreRequestCycles = 10,
+				 kPartialRowCycles = 2, kTileStartCycles = 250;
+
 void insertFence(Location loc, OpBuilder &rewriter) {
 	auto asmDialect = LLVM::AsmDialectAttr::get(
 		rewriter.getContext(), LLVM::AsmDialect::AD_ATT);
@@ -1977,8 +1980,7 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 	// they rank first is within 2% of the fastest one.
 	double loopWsCycles(
 		const LoopWsMatmul &op, size_t I, size_t J, size_t K) const {
-		const double load = 7, store = 10, newRow = 2, sharedBank = 1.1,
-					 tileStart = 250;
+		const double sharedBank = 1.1;
 		const size_t tileI = I * dim, tileJ = J * dim, tileK = K * dim;
 		const size_t numI = llvm::divideCeil(op.dimI, tileI);
 		const size_t numJ = llvm::divideCeil(op.dimJ, tileJ);
@@ -1993,9 +1995,9 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 
 		auto loadCycles = [&](size_t rows, size_t cols, size_t col,
 							  size_t numCols, size_t stride) {
-			return load *
+			return kLoadRequestCycles *
 				loadRequests(rows, cols * sizeOfElemT, col * sizeOfElemT, stride) +
-				(cols < numCols ? newRow * rows : 0);
+				(cols < numCols ? kPartialRowCycles * rows : 0);
 		};
 		double cycles = 0, lastCompute = 0, lastStore = 0;
 		for (size_t i = 0; i < op.dimI; i += tileI) {
@@ -2015,15 +2017,15 @@ class GemminiTileMatMulLowering : public ConvertOpToLLVMPattern<TileMatMulOp> {
 							? loadCycles(cols, depth, k, op.dimK, op.strideB)
 							: loadCycles(depth, cols, j, op.dimJ, op.strideB);
 					if (op.hasBias && k == 0)
-						loads += load * rows * colBlocks;
+						loads += kLoadRequestCycles * rows * colBlocks;
 					if (k + tileK >= op.dimK)
-						stores = store *
+						stores = kStoreRequestCycles *
 								loadRequests(rows, cols * op.sizeOfC, j * op.sizeOfC,
 									op.strideC) +
-							(cols < op.dimJ ? newRow * rows : 0);
+							(cols < op.dimJ ? kPartialRowCycles * rows : 0);
 					// Gemmini loads a tile while it computes the previous one.
 					cycles += std::max({lastCompute, loads, lastStore});
-					lastCompute = tileStart +
+					lastCompute = kTileStartCycles +
 						llvm::divideCeil(rows, dim) * colBlocks *
 							llvm::divideCeil(depth, dim) * dim *
 							(sharesBank ? sharedBank : 1.0);
@@ -3397,6 +3399,94 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 			tileConvOp, flushValue, flushValue);
 	}
 
+	struct ConvShape {
+		int out, outChannels, inChannels, stride, kernel;
+	};
+	struct ConvTile {
+		int rows, cols, outChannels, inChannels;
+	};
+
+	double loopConvCycles(const ConvShape &conv, const ConvTile &tile) const {
+		const int line = 64, area = conv.kernel * conv.kernel;
+		auto blocks = [&](int size) { return (double)llvm::divideCeil(size, dim); };
+		auto lines = [&](int bytes) { return (double)llvm::divideCeil(bytes, line); };
+		// A block of fewer than 8 rows takes as long as one of 8.
+		auto blockRows = [&](int cols) {
+			double rows = 0;
+			for (int x = 0; x < cols; x += dim)
+				rows += std::max<int64_t>(8, std::min<int64_t>(dim, cols - x));
+			return rows;
+		};
+		double cycles = 0, lastCompute = 0, lastStore = 0;
+		for (int r = 0; r < conv.out; r += tile.rows)
+			for (int c = 0; c < conv.out; c += tile.cols)
+				for (int f = 0; f < conv.outChannels; f += tile.outChannels)
+					for (int k = 0; k < conv.inChannels; k += tile.inChannels) {
+						const int rows = std::min(tile.rows, conv.out - r);
+						const int cols = std::min(tile.cols, conv.out - c);
+						const int filters =
+							std::min(tile.outChannels, conv.outChannels - f);
+						const int depth =
+							std::min(tile.inChannels, conv.inChannels - k);
+						const double pixels =
+							(double)(rows * conv.stride + conv.kernel - 1) *
+							(cols * conv.stride + conv.kernel - 1);
+						const double weights = (double)area * depth;
+						double loads =
+							kLoadRequestCycles *
+							(pixels * lines(depth) + weights * lines(filters));
+						if (depth < conv.inChannels)
+							loads += kPartialRowCycles * pixels;
+						if (filters < conv.outChannels)
+							loads += kPartialRowCycles * weights;
+						// Gemmini loads a tile while it computes the previous one.
+						cycles += std::max({lastCompute, loads, lastStore});
+						lastCompute = kTileStartCycles +
+							rows * blockRows(cols) * area * blocks(filters) *
+								blocks(depth);
+						lastStore = k + depth == conv.inChannels
+							? kStoreRequestCycles * rows * cols * lines(filters)
+							: 0;
+					}
+		return cycles + lastCompute + lastStore;
+	}
+
+	std::optional<ConvTile> pickConvTile(const ConvShape &conv) const {
+		auto evenSizes = [](int size, int unit) {
+			SmallVector<int> sizes;
+			const int units = llvm::divideCeil(size, unit);
+			for (int parts = 1; parts <= units; ++parts) {
+				int part = std::min<int>(
+					size, llvm::divideCeil(units, parts) * unit);
+				if (sizes.empty() || part != sizes.back())
+					sizes.push_back(part);
+			}
+			return sizes;
+		};
+		auto rowsUsed = [&](bool acc, const ConvTile &tile) {
+			return tiledConvTotalSpadRows(acc, conv.stride, 1, 1, false, false,
+				false, 1, tile.rows, tile.cols, tile.outChannels, conv.kernel,
+				conv.kernel, tile.inChannels, 1, 1);
+		};
+		std::optional<ConvTile> best;
+		double bestCycles = 0;
+		for (int rows : evenSizes(conv.out, 1))
+			for (int cols : evenSizes(conv.out, 1))
+				for (int filters : evenSizes(conv.outChannels, dim))
+					for (int depth : evenSizes(conv.inChannels, dim)) {
+						ConvTile tile{rows, cols, filters, depth};
+						if (rowsUsed(true, tile) > accRows / 2 ||
+							rowsUsed(false, tile) > BANK_NUM * bankRows / 2)
+							continue;
+						const double cycles = loopConvCycles(conv, tile);
+						if (!best || cycles < bestCycles) {
+							best = tile;
+							bestCycles = cycles;
+						}
+					}
+		return best;
+	}
+
 	int tiledConvTotalSpadRows(bool acc, int stride, int inputDilation,
 		int kernelDilation, bool downsample, bool transWeight0132,
 		bool transInput3120, int batches, int porows, int pocols, int ochs,
@@ -3608,6 +3698,20 @@ class GemminiTileConvLowering : public ConvertOpToLLVMPattern<TileConvOp> {
 					nothingIncreased = false;
 				}
 			}
+		}
+		const bool isPlain = noPool && !downsample && batchSize == 1 &&
+			outRowDim == outColDim && inputDilation == 1 && kernelDilation == 1 &&
+			!wrot180 && !transOutput1203 && !transInput3120 &&
+			!transWeight1203 && !transWeight0132;
+		if (std::optional<ConvTile> tile = isPlain
+				? pickConvTile(
+					  {outRowDim, outChannels, inChannels, (int)stride, kernelDim})
+				: std::nullopt) {
+			args[orowsIdx] = tile->rows;
+			args[ocolsIdx] = tile->cols;
+			args[outChannelsIdx] = tile->outChannels;
+			args[inChannelsIdx] = tile->inChannels;
+			args[4] = args[5] = kernelDim;
 		}
 		const int batches = args[0];
 		const int orows = args[1];
@@ -4450,8 +4554,199 @@ LogicalResult Int8MaxPoolEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
 	return success();
 }
 
-static void lowerInt8Generics(
-	FunctionOpInterface func, int64_t dim, int64_t addrLen, int64_t accRows) {
+struct ZeroPadEmitter : Emitter {
+	LogicalResult emit(OpBuilder &b, linalg::GenericOp op);
+};
+
+LogicalResult ZeroPadEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
+	ArrayRef<int64_t> pad =
+		op->getAttrOfType<DenseI64ArrayAttr>(kZeroPadAttr).asArrayRef();
+	int64_t top = pad[0], outRows = pad[2];
+	memref::LoadOp load;
+	op.walk([&](memref::LoadOp l) { load = l; });
+	if (!load)
+		return failure();
+	Value image = load.getMemRef(), result = op.getDpsInits()[0];
+	auto type = cast<MemRefType>(image.getType());
+	if (!isPacked(type) || !isPacked(cast<MemRefType>(result.getType())))
+		return failure();
+	int64_t channels = type.getShape().back();
+	int64_t batches = type.getRank() == 4 ? type.getDimSize(0) : 1;
+	int64_t rows = type.getDimSize(type.getRank() - 3);
+	int64_t middle = type.getDimSize(type.getRank() - 2) * channels;
+	int64_t line = pad[3] * channels, left = pad[1] * channels;
+
+	int64_t blocks = std::max<int64_t>(1, std::min<int64_t>(4, MAX_BYTES / dim));
+	int64_t lineBytes = blocks * dim, slotRows = blocks * dim;
+	insertFence(loc, b);
+	b.create<ConfigIntrOp>(loc, constant(b, NO_ACTIVATION << 2 | CONFIG_ST),
+		constant(b,
+			(uint64_t)acc_scale_t_to_acc_scale_t_bits(1.0f) << 32 |
+				(uint32_t)line));
+	configureLoad(b, 0, 1.0f, middle);
+	const int64_t zeroSlot = 0, firstImageSlot = slotRows;
+	b.create<MvinIntrOp>(
+		loc, constant(b, 0), constant(b, local(dim, lineBytes, zeroSlot)));
+	constexpr int64_t kSlots = 4;
+
+	Value source = getDmaAddress(b, image), target = getDmaAddress(b, result);
+	auto forEachBlock = [&](OpBuilder &b, int64_t height, int64_t bytes,
+							auto body) {
+		forEachChunk(b, loc, height, dim, [&](OpBuilder &b, Value r, int64_t h) {
+			forEachChunk(b, loc, bytes, kSlots * lineBytes,
+				[&](OpBuilder &b, Value c, int64_t w) {
+					for (int64_t skip = 0; skip < w; skip += lineBytes)
+						body(b, r, c, skip, h, std::min(lineBytes, w - skip));
+				});
+		});
+	};
+	auto at = [&](OpBuilder &b, Value address, Value r, Value c, int64_t skip,
+				  int64_t pitch) -> Value {
+		return b.create<arith::AddIOp>(loc,
+			advance(b, advance(b, address, r, pitch), c, 1), constant(b, skip));
+	};
+	auto clear = [&](OpBuilder &b, Value corner, int64_t skipped,
+					 int64_t height, int64_t bytes) {
+		forEachBlock(b, height, bytes,
+			[&](OpBuilder &b, Value r, Value c, int64_t skip, int64_t h,
+				int64_t w) {
+				b.create<MvoutIntrOp>(loc,
+					at(b, corner, r, c, skipped + skip, line),
+					constant(b, local(h, w, zeroSlot)));
+			});
+	};
+	forEachChunk(b, loc, batches, 1, [&](OpBuilder &b, Value n, int64_t) {
+		Value read = advance(b, source, n, rows * middle);
+		Value write = advance(b, target, n, outRows * line);
+		int64_t first = top * line, last = first + rows * line;
+		clear(b, write, 0, top, line);
+		clear(b, write, first, rows, left);
+		clear(b, write, first + left + middle, rows, line - left - middle);
+		clear(b, write, last, outRows - top - rows, line);
+		forEachBlock(b, rows, middle,
+			[&](OpBuilder &b, Value r, Value c, int64_t skip, int64_t h,
+				int64_t w) {
+				int64_t slot = firstImageSlot + skip / lineBytes * slotRows;
+				Value held = constant(b, local(h, w, slot));
+				b.create<MvinIntrOp>(loc, at(b, read, r, c, skip, middle), held);
+				b.create<MvoutIntrOp>(
+					loc, at(b, write, r, c, first + left + skip, line), held);
+			});
+	});
+	insertFence(loc, b);
+	return success();
+}
+
+struct WindowedMatmulEmitter : Emitter {
+	const WindowedMatmul &conv;
+	int64_t bankRows;
+
+	LogicalResult emit(OpBuilder &b, linalg::GenericOp op);
+};
+
+LogicalResult WindowedMatmulEmitter::emit(OpBuilder &b, linalg::GenericOp op) {
+	Value image = op.getDpsInputs()[0], filter = op.getDpsInputs()[1],
+		  result = op.getDpsInits()[0];
+	SmallVector<int64_t> in, out;
+	int64_t offset;
+	if (failed(cast<MemRefType>(image.getType())
+				   .getStridesAndOffset(in, offset)) ||
+		failed(cast<MemRefType>(result.getType())
+				   .getStridesAndOffset(out, offset)) ||
+		llvm::any_of(in, ShapedType::isDynamic) ||
+		llvm::any_of(out, ShapedType::isDynamic) ||
+		!isPacked(cast<MemRefType>(filter.getType())))
+		return failure();
+	SmallVector<int64_t> sizes = op.getStaticLoopRanges();
+	int64_t batches = 1, batchIn = 0, batchOut = 0;
+	if (sizes.size() == 7) {
+		batches = sizes.front(), batchIn = in.front(), batchOut = out.front();
+		for (SmallVector<int64_t> *v : {&sizes, &in, &out})
+			v->erase(v->begin());
+	}
+	int64_t H = sizes[0], W = sizes[1], F = sizes[2], Y = sizes[3], C = sizes[5];
+	if (in[2] != 1 || in[1] != C || out[2] != 1)
+		return failure();
+
+	// A tile fills at most half of each memory, so that the next one loads while it
+	// computes.
+	int64_t depth = sizes[4] * C, accBlocks = accRows / 2 / dim,
+			spadBlocks = BANK_NUM * bankRows / 2 / dim;
+	int64_t tileI = std::min<int64_t>(llvm::divideCeil(W, dim), accBlocks);
+	int64_t tileK = std::min<int64_t>(
+		llvm::divideCeil(depth, dim), spadBlocks / (tileI + 1));
+	int64_t tileJ = std::min<int64_t>({(int64_t)llvm::divideCeil(F, dim),
+		accBlocks / tileI, spadBlocks / tileK - tileI});
+	// Whole 64-byte lines load faster.
+	int64_t line = std::max<int64_t>(1, 64 / dim);
+	if (tileJ * dim < F && tileJ > line)
+		tileJ = tileJ / line * line;
+
+	insertFence(loc, b);
+	llvm::APFloat one(1.0f);
+	b.create<ConfigExOp>(loc, WEIGHT_STATIONARY, NO_ACTIVATION, /*sysShift=*/0,
+		one, /*cStride=*/1, /*aStride=*/1, /*aTranspose=*/false,
+		/*bTranspose=*/false);
+	int64_t strideA = conv.strideW * C;
+	b.create<ConfigStOp>(loc, constant(b, out[1] * 4), NO_ACTIVATION, one);
+	for (auto [id, stride] : llvm::enumerate(ArrayRef<int64_t>{strideA, F, 0}))
+		b.create<ConfigLdOp>(loc, constant(b, stride), one, /*shrunk=*/false, id);
+
+	auto skip = [&](OpBuilder &b, Value address, int64_t bytes) -> Value {
+		return b.create<arith::AddIOp>(loc, address, constant(b, bytes));
+	};
+	auto emitTile = [&](OpBuilder &b, Value a, Value weights, Value c,
+						int64_t width, int64_t filters) {
+		auto pad = [&](int64_t size) { return llvm::alignTo(size, dim) - size; };
+		for (int64_t y = 0; y < Y; ++y) {
+			for (int64_t k = 0; k < depth; k += tileK * dim) {
+				int64_t cols = std::min(tileK * dim, depth - k);
+				bool isFirst = y == 0 && k == 0;
+				bool isLast = y == Y - 1 && k + cols == depth;
+				b.create<LoopWsConfigBoundsIntrOp>(loc,
+					constant(b,
+						pad(cols) << 32 | pad(filters) << 16 | pad(width)),
+					constant(b,
+						llvm::divideCeil(cols, dim) << 32 |
+							llvm::divideCeil(filters, dim) << 16 |
+							llvm::divideCeil(width, dim)));
+				b.create<LoopWsConfigAddrsABIntrOp>(loc,
+					skip(b, a, y * conv.dilationH * in[0] + k),
+					skip(b, weights, (y * depth + k) * F));
+				Value none = constant(b, 0);
+				b.create<LoopWsConfigAddrsDCIntrOp>(
+					loc, none, isLast ? c : none);
+				b.create<LoopWsConfigStridesABIntrOp>(
+					loc, constant(b, strideA), constant(b, F));
+				b.create<LoopWsConfigStridesDCIntrOp>(
+					loc, none, constant(b, out[1]));
+				b.create<LoopWsIntrOp>(loc,
+					constant(b, /*fullC=*/1 << 1 | (isFirst ? 0 : 1)), none);
+			}
+		}
+	};
+	Value source = getDmaAddress(b, image), weights = getDmaAddress(b, filter),
+		  target = getDmaAddress(b, result);
+	forEachChunk(b, loc, batches, 1, [&](OpBuilder &b, Value n, int64_t) {
+		Value a = advance(b, source, n, batchIn);
+		Value c = advance(b, target, n, batchOut * 4);
+		forEachChunk(b, loc, H, 1, [&](OpBuilder &b, Value h, int64_t) {
+			Value aRow = advance(b, a, h, conv.strideH * in[0]);
+			Value cRow = advance(b, c, h, out[0] * 4);
+			for (int64_t w = 0; w < W; w += tileI * dim)
+				for (int64_t f = 0; f < F; f += tileJ * dim)
+					emitTile(b, skip(b, aRow, w * strideA), skip(b, weights, f),
+						skip(b, cRow, (w * out[1] + f) * 4),
+						std::min(tileI * dim, W - w),
+						std::min(tileJ * dim, F - f));
+		});
+	});
+	insertFence(loc, b);
+	return success();
+}
+
+static void lowerInt8Generics(FunctionOpInterface func, int64_t dim,
+	int64_t addrLen, int64_t accRows, int64_t bankRows) {
 	SmallVector<linalg::GenericOp> generics;
 	func.walk([&](linalg::GenericOp op) {
 		if (op.hasPureBufferSemantics())
@@ -4460,10 +4755,25 @@ static void lowerInt8Generics(
 	for (linalg::GenericOp op : generics) {
 		OpBuilder builder(op);
 		Emitter base{op.getLoc(), dim, addrLen, accRows};
+		if (op->hasAttr(kZeroPadAttr)) {
+			if (succeeded(ZeroPadEmitter{base}.emit(builder, op)))
+				op.erase();
+			continue;
+		}
 		if (std::optional<Int8MaxPool> pool = matchInt8MaxPool(op)) {
 			if (succeeded(Int8MaxPoolEmitter{base, *pool}.emit(builder, op))) {
 				op.erase();
 				pool->init.erase();
+			}
+			continue;
+		}
+		std::optional<WindowedMatmul> conv = matchWindowedMatmul(op);
+		linalg::FillOp zeros = conv ? getOutputFill(op) : nullptr;
+		if (zeros && matchPattern(zeros.getInputs()[0], m_Zero())) {
+			if (succeeded(WindowedMatmulEmitter{base, *conv, bankRows}.emit(
+					builder, op))) {
+				op.erase();
+				zeros.erase();
 			}
 			continue;
 		}
@@ -4623,7 +4933,7 @@ struct GemminiLegalizeForLLVMExportPass final
 			useLoopWs, dispatchDebug);
 
 		lowerInt8Generics(func, this->dim.getValue(), this->addrLen.getValue(),
-			this->accRows.getValue());
+			this->accRows.getValue(), this->bankRows.getValue());
 
 		LLVMConversionTarget target(*ctx);
 		configureGemminiLegalizeForExportTarget(target);

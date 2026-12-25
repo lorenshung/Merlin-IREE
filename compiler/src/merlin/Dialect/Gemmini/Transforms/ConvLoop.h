@@ -18,6 +18,20 @@ namespace mlir::iree_compiler::Gemmini {
 /// one stride for both directions and no dilation.
 std::optional<int64_t> getConvLoopStride(linalg::GenericOp conv);
 
+/// An i8 x i8 -> i32 convolution over (h, w, f, y, x, c), or (n, h, w, f, y, x, c)
+/// for a batch. The windows of one output row are the rows of a matrix that
+/// starts at the row's first pixel and steps by strideW pixels, so Gemmini's
+/// matmul loop can read them from the image.
+struct WindowedMatmul {
+	int64_t strideH, strideW, dilationH;
+};
+std::optional<WindowedMatmul> matchWindowedMatmul(linalg::GenericOp op);
+
+bool isZeroFilled(Value tensor);
+
+/// Whether the body of `op` is out + sext(lhs) * sext(rhs).
+bool isMulAccBody(linalg::GenericOp op);
+
 /// Whether `map` reads one bias per output channel, the only kind the loop adds.
 bool isPerChannelBias(AffineMap map);
 

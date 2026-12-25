@@ -8,11 +8,13 @@ On AWS F2 at October's bitstream, the only like-for-like comparison:
 
 | Model | October | Fixed | Gain |
 |---|---|---|---|
-| ResNet-50 INT8 | 2,088,696,169 | 323,289,748 | 6.5x |
-| TinyLlama-1.1B INT8, 16 tokens | 13,360,733,021 | 4,051,950,918 | 3.3x |
-| SmolVLA INT8, 1 denoise step | 1,228,473,542,136 | 255,979,097,711 | 4.8x |
+| ResNet-50 INT8 | 2,088,696,169 | 136,600,463 | 15.3x |
+| TinyLlama-1.1B INT8, 16 tokens | 13,360,733,021 | 4,012,459,868 | 3.3x |
+| SmolVLA INT8, 1 denoise step | 1,228,473,542,136 | 253,841,752,683 | 4.8x |
 
-ResNet compiles to faster code since that run, and has not been rerun on F2. On the U250 it went from 321.2M to 139.1M cycles, or 50.3M with rounded shortcuts. Some int8 matmuls in TinyLlama and SmolVLA now use different tiles, and neither model has been rerun. [KERNELS.md](KERNELS.md) has those matmuls before and after.
+With `--iree-gemmini-round-residual-operands`, which rounds each shortcut input as Merlin does, ResNet takes 52,028,099 cycles. October has no such run.
+
+TinyLlama and SmolVLA compile to the same code since these runs. ResNet does not, because its padding and convolution tiles changed. On the U250 that took it from 139.1M to 130.4M cycles, or from 50.3M to 41.6M with rounded shortcuts. It has not been rerun on F2.
 
 - [MERLIN.md](MERLIN.md) compares IREE with Merlin and Gemmini's C library on one FPGA.
 - [F2.md](F2.md) has the 16 canonical kernels, output checks and the effect of each change.
@@ -27,14 +29,18 @@ The plugin source in `compiler/` is complete. IREE itself also needs two patches
 
 1. `git apply --include='third_party/*' work-2026-10/fixW/merged-compiler-fixes.patch`
 2. `git apply work-2026-12/gemmini-fixes/patches/iree-core.patch`
+3. Configure `third_party/iree_bar` with `-DIREE_CMAKE_PLUGIN_PATHS=<repository root> -DMERLIN_ENABLE_CORE=ON -DMERLIN_ENABLE_TARGET_GEMMINI=ON`. Without the last two the compiler builds, but has no Gemmini support.
 
-A fresh clone of the first pull request, with both patches, built in 15 minutes. It generated the same assembly as the tested compiler for all three models and the kernels.
+A fresh clone built this way takes about 25 minutes. It generated the same assembly as the tested compiler for all three models and the kernels, and passed all 37 plugin tests. That check was for the previous pull request. This one adds two tests and no build steps.
 
 ## Plugin changes
 
 - Tile selection. Matmul output tiles were capped at 16x16. A matmul now runs as one workgroup unless it needs a stack temporary.
 - Native convolution. Stride-1 and ReLU convolutions now match, addresses include the buffer offset, and output rows can have a pitch. 1x1 convolutions become matmuls.
-- Other convolutions. A convolution that Gemmini's convolution loop cannot run becomes a matmul over gathered windows. That covers an i32 result, uneven strides, dilation and a sliced input. `ConvLoop.cpp` holds the rules.
+- Other convolutions. A convolution that Gemmini's convolution loop cannot run becomes a matmul over gathered windows. That covers uneven strides, dilation, a sliced input and an i32 result that does not start from zero. `ConvLoop.cpp` holds the rules.
+- An int8 convolution with a raw i32 result. Gemmini's convolution loop cannot store i32, so this used to be a matmul over windows that Rocket copied. Now each row of windows is read from the image in place, as a matrix whose rows overlap, and the rows of the kernel add up in the accumulator. The compiler also undoes im2col when the source already contains it.
+- Zero padding of int8 images. Gemmini stores zeros on the border and copies the image between them. Rocket used to clear the whole buffer and then copy.
+- Convolution tiles. The tile of Gemmini's convolution loop now comes from a cost model with the constants of the matmul one. On 48 tiles of 4 convolutions timed on the U250, it picks one within 1.6% of the fastest. The old search shrank the largest size until the tile fit, which left uneven tiles.
 - A convolution without a bias, or with a requantization that multiplies by one scale and never divides, now runs in Gemmini's convolution loop.
 - ReLU after an int8 convolution. Gemmini's convolution loop now runs every common way to write it: `maxsi`, any `cmpi` or `cmpf` with `select`, a clip that starts at 0, a max before requantization, and an fp32 ReLU between two quantizations. Only `x > 0 ? x : 0` matched before.
 - Steps after the convolution. ReLU6, leaky ReLU, a shortcut addition and a rescale now run as their own dispatch, so the convolution keeps the fast loop.
@@ -53,7 +59,7 @@ A fresh clone of the first pull request, with both patches, built in 15 minutes.
 - Requantization. f64 scale constants fold to f32, a fused bias add is split back out, and epilogues write in place.
 - A zero fill is no longer loaded as a bias, and no longer written before Gemmini overwrites the output.
 - An addition of two scaled int8 values no longer uses f32 math on Rocket. After a matmul with at least 65,536 outputs, such as ResNet's shortcuts, it looks up a table of all 65,536 results. Otherwise it becomes two 256-entry tables, an integer add and a shift. The compiler checks all 65,536 pairs first. About 4% of random scales fail that check and keep f32 math.
-- Convolution windows and zero padding are copied as 8-byte words.
+- Convolution windows that are still gathered, and zero padding that also pads the batch, are copied as 8-byte words.
 - Constant fp32 weights at least 256 columns wide are stored by output column.
 - Int8 max pools with a 2x2 or 3x3 window and a stride of 1 to 3 now run on Gemmini, in the store. Padding stays in i8.
 - A step that quantizes a value back to the i8 it already was is removed. The compiler checks all 256 inputs first.
@@ -138,18 +144,21 @@ U250 cycles, warm. All match NumPy bit for bit. The additions use the rounding f
 - 40 of 40 matmul, convolution and attention kernels match on the U250 with the latest build.
 - 19 batch matmul cases and 12 matmul shapes from TinyLlama and SmolVLA match on the U250. `gen_batch.py` and `gen_shapes.py` in `scripts/kern/` write them. The batch cases cover uneven sizes, a nonzero start, rescales, ReLU, a transposed result and unrolled sources in any order.
 - 32 of 32 elementwise, sum and pool kernels match on F2 with the latest build.
-- ResNet and TinyLlama outputs are bit-identical before and after the latest speedups.
+- ResNet, TinyLlama and SmolVLA outputs on F2 are bit-identical before and after the latest speedups.
 - 8 convolution endings, 7 shapes, 14 ReLU spellings, 7 plain variants, 10 zero points and 10 int8 steps match NumPy bit for bit on Spike with the latest build. They are in `scripts/models/` under `tails`, `shapes`, `relu`, `plain`, `zp` and `steps`. All of them also match on the U250. The shapes and plain variants ran there with an earlier build.
 - `exact` has 13 cases aimed at the accumulator values where one combined scale rounds differently. The build before this change gets 6 of them wrong. `sums` runs 10 kinds of addition over all 65,536 pairs. Both match on Spike and on the U250.
 - `scripts/models/zp/stress.cpp` simulates 36,000 random scales at every accumulator value near a rounding boundary. None of its 139 million results is wrong. One combined scale gets 30,948 of them wrong.
 - The convolution and cleanup changes leave the generated assembly the same for all three models and for every kernel except `nconv_28_128_nobias_B`, which now uses the convolution loop.
-- 37 of 37 plugin lit tests pass, and so do three of IREE's own tests around the changed passes. `translate-to-llvmir` had never run. Its input did not parse, and `mlir-translate` does not know the Gemmini dialect. It now translates through `iree-opt` and the plugin.
+- 23 convolutions and pads of awkward shapes match on Spike and on the U250. `gen_windows.py` writes them. They cover strides, dilation, channel counts that do not divide by 16, 700 columns or channels, batches, and uneven padding.
+- 39 of 39 plugin lit tests pass, and so do three of IREE's own tests around the changed passes. `translate-to-llvmir` had never run. Its input did not parse, and `mlir-translate` does not know the Gemmini dialect. It now translates through `iree-opt` and the plugin.
 - TinyLlama and SmolVLA miss the 0.001 tolerance against PyTorch, and so does IREE on x86 without Gemmini. [F2.md](F2.md) has the details.
 
 ## Not done
 
 - SmolVLA's attention value matmul reads its second matrix by column. Transposing it first was tried and left out. On the U250 a 1024x64x1024 fp32 matmul went from 188.8M to 181.8M cycles, 4%. Rocket needs 31 instructions for every 16 multiplies in either layout, so cache misses are the smaller part.
-- ResNet's input conversion, padding copies and one bias broadcast stay on Rocket, 20.5M of the 51.9M cycles in the last traced run.
+- ResNet's input conversion, one bias broadcast and two strided copies stay on Rocket, 16.8M of the 41.7M cycles in the last traced run.
+- A raw i32 convolution loads its filters again for every output row, which limits `conv_14_256`. Gemmini could keep them in half of its scratchpad.
+- The fixed cost of an IREE call, about 10,700 instructions, is most of the time in the small attention kernels.
 - TinyLlama's fp32 output layer stays on Rocket, because this Gemmini has no float datapath.
 
 `scripts/` holds the scripts as run. They contain absolute paths from the machine they ran on.

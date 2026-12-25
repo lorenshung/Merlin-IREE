@@ -1,16 +1,16 @@
 // RUN: iree-opt %s --split-input-file --iree-plugin=gemmini --pass-pipeline='builtin.module(func.func(gemmini-preprocess))' | FileCheck %s
 
-// CHECK-LABEL: func.func @pad
-//       CHECK:   iree_tensor_ext.bitcast %{{.+}} : tensor<4x56x56x64xi8> -> tensor<4x56x56x8xi64>
-//       CHECK:   tensor.pad {{.*}} low[0, 1, 1, 0] high[0, 1, 1, 0]
-//       CHECK:   iree_tensor_ext.bitcast %{{.+}} : tensor<4x58x58x8xi64> -> tensor<4x58x58x64xi8>
-func.func @pad(%a: tensor<4x56x56x64xi8>) -> tensor<4x58x58x64xi8> {
+// CHECK-LABEL: func.func @pad_batch
+//       CHECK:   iree_tensor_ext.bitcast %{{.+}} : tensor<1x7x7x64xi8> -> tensor<1x7x7x8xi64>
+//       CHECK:   tensor.pad {{.*}} low[0, 1, 1, 0] high[1, 1, 1, 0]
+//       CHECK:   iree_tensor_ext.bitcast %{{.+}} : tensor<2x9x9x8xi64> -> tensor<2x9x9x64xi8>
+func.func @pad_batch(%a: tensor<1x7x7x64xi8>) -> tensor<2x9x9x64xi8> {
   %z = arith.constant 0 : i8
-  %0 = tensor.pad %a low[0, 1, 1, 0] high[0, 1, 1, 0] {
-  ^bb0(%i: index, %j: index, %k: index, %l: index):
+  %0 = tensor.pad %a low[0, 1, 1, 0] high[1, 1, 1, 0] {
+  ^bb0(%n: index, %i: index, %j: index, %k: index):
     tensor.yield %z : i8
-  } : tensor<4x56x56x64xi8> to tensor<4x58x58x64xi8>
-  return %0 : tensor<4x58x58x64xi8>
+  } : tensor<1x7x7x64xi8> to tensor<2x9x9x64xi8>
+  return %0 : tensor<2x9x9x64xi8>
 }
 
 // -----

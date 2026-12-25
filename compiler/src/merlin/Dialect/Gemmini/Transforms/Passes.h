@@ -155,6 +155,11 @@ bool roundsResidualOperands();
 // op into the dispatch of a linalg producer, which already has a pipeline.
 bool isStandaloneInt8Sum(linalg::GenericOp op);
 
+// Marks a generic that puts an i8 image in the middle of a zeroed output. It
+// holds the zero rows above the image, the zero columns to its left, and the rows
+// and columns of the output.
+constexpr llvm::StringLiteral kZeroPadAttr = "gemmini.zero_pad";
+
 // True when one dispatch should loop over the batches of a batch matmul with
 // this result. Larger products get one dispatch each, whose cost they hide.
 bool fitsBatchLoop(ShapedType product);
