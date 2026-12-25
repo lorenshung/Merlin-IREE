@@ -1,7 +1,7 @@
 #!/bin/bash
 # build.sh TAG VMFB [plain|trace] [NINV]: link the ResNet VMFB with its input and ORT reference into models/elf/TAG.elf
 set -euo pipefail
-source /scratch2/loren/iree-sota-work/env.sh; T=$1; V=$(readlink -f $2); PX=OFF; [ "${3:-plain}" = trace ] && PX=ON
+source /scratch2/loren/iree-fair/w/env.sh; T=$1; V=$(readlink -f $2); PX=OFF; [ "${3:-plain}" = trace ] && PX=ON
 A=$W/models/apps-$T; B=$W/models/build-$T; mkdir -p $W/models/elf
 python3 $W/kern/src/gen_app.py $A/resnet resnet50 "${ENTRY:-module.main_graph}" ${4:-1} 0.6 0.0 --vmfb $V --in $W/models/rn_input.f32:f32:1x3x224x224 --ref $W/models/rn_golden.f32
 date > $A/resnet/payload.stamp

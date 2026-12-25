@@ -12,8 +12,11 @@ On AWS F2 at October's bitstream, the only like-for-like comparison:
 | TinyLlama-1.1B INT8, 16 tokens | 13,360,733,021 | 4,051,950,918 | 3.3x |
 | SmolVLA INT8, 1 denoise step | 1,228,473,542,136 | 255,979,097,711 | 4.8x |
 
+ResNet compiles to faster code since that run, and has not been rerun on F2. On the U250 it went from 321.2M to 139.1M cycles, or 50.3M with rounded shortcuts. Some int8 matmuls in TinyLlama and SmolVLA now use different tiles, and neither model has been rerun. [KERNELS.md](KERNELS.md) has those matmuls before and after.
+
+- [MERLIN.md](MERLIN.md) compares IREE with Merlin and Gemmini's C library on one FPGA.
 - [F2.md](F2.md) has the 16 canonical kernels, output checks and the effect of each change.
-- [KERNELS.md](KERNELS.md) has 40 kernels on the local U250, measured before the latest speedups.
+- [KERNELS.md](KERNELS.md) has 40 kernels on the local U250, and how much of Gemmini each one uses.
 - [OPS.md](OPS.md) has core ATen op coverage.
 
 The ResNet model was rebuilt from the surviving ONNX file with a synthetic input, because the original MLIR was not found.
@@ -42,14 +45,20 @@ A fresh clone of the first pull request, with both patches, built in 15 minutes.
 - A constant, nonzero starting value of the accumulator is now added to the bias, for convolutions and matmuls. The convolution loop used to drop it.
 - Two kinds of int8 convolution gave wrong results and now give correct ones: a bias that varies per pixel, and a kernel that is not square. October's plugin has the same code. None of the three models or the kernels uses either.
 - Fp32 convolutions also become a matmul over gathered windows, which stay on Rocket. This is SmolVLA's patch embedding.
-- Batch matmul. An int8 `linalg.batch_matmul` splits into one matmul per batch.
+- Batch matmul. An int8 `linalg.batch_matmul` whose output is at most 64x64 per batch runs as one dispatch with a loop inside. Gemmini is configured and fenced once around the loop when Rocket touches no memory in it. A larger batch still becomes its own matmul and dispatch. A batch matmul that the source unrolls into slices, matmuls and inserts is put back together first.
+- Matmul tiles. A cost model now picks the tile of a matmul that uses Gemmini's hardware loop. It counts load and store requests, which cover at most one 64-byte line each, and the overlap of one tile's loads with the previous tile's compute. [KERNELS.md](KERNELS.md) has the measurements behind it.
+- The fence between two batches is kept when a matmul keeps an operand in one scratchpad half across tiles. Without it, the next batch loads over data still in use. Spike does not show this, the U250 does.
+- Stack buffers inside a loop move to the start of the function, so the stack no longer grows with each iteration.
 - Int8 sums. Elementwise add, subtract, negate, scale and ReLU run through the accumulator. Sums and average pools become a matmul with a constant count matrix.
 - Requantization. f64 scale constants fold to f32, a fused bias add is split back out, and epilogues write in place.
 - A zero fill is no longer loaded as a bias, and no longer written before Gemmini overwrites the output.
 - An addition of two scaled int8 values no longer uses f32 math on Rocket. After a matmul with at least 65,536 outputs, such as ResNet's shortcuts, it looks up a table of all 65,536 results. Otherwise it becomes two 256-entry tables, an integer add and a shift. The compiler checks all 65,536 pairs first. About 4% of random scales fail that check and keep f32 math.
 - Convolution windows and zero padding are copied as 8-byte words.
 - Constant fp32 weights at least 256 columns wide are stored by output column.
-- Padded i8 maxpool stays in i8.
+- Int8 max pools with a 2x2 or 3x3 window and a stride of 1 to 3 now run on Gemmini, in the store. Padding stays in i8.
+- A step that quantizes a value back to the i8 it already was is removed. The compiler checks all 256 inputs first.
+- With `--iree-gemmini-round-residual-operands`, an addition of two scaled int8 values runs on Gemmini if it stays within 2 of exact rounding for all 65,536 pairs. The flag is off by default.
+- An int8 sum written as separate steps (widen, add, clip, narrow), a clip written as compare and select in either order, and a `torch.bmm` that arrives as a `linalg.generic` now reach Gemmini.
 
 ## IREE changes
 
@@ -61,6 +70,10 @@ These change IREE itself, so describe the baseline as IREE with these fixes.
 - An operation whose result every step of a loop reads in full is no longer recomputed inside that loop. SmolVLA's softmax recomputed a row's maximum for every two elements it summed.
 - Fp32 matmuls without vector registers use a 4x4 tile, or 1x16 for one row. IREE's 8x32 default does not fit in 32 registers.
 - The runtime no longer clears HAL buffers when it allocates them. Their contents were never guaranteed.
+- `iree_vm_invoke` no longer clears its 8 KiB of stack storage on each call.
+- Loops in RISC-V dispatch code start on a 4-byte boundary. Rocket fetches 4 bytes at a time, so a loop that starts 2 bytes off costs one more cycle per pass. Before, any change to a dispatch could move the loops of the ones after it. `res_784_128_512` ran in 6.28M or 6.68M cycles with the same instructions.
+- The inline execution models accept a module with more than one initializer. Their dialects had no inliner interface.
+- A constant made of several parts keeps its initializer. `FoldGlobals` dropped it in the inline execution models, and the dispatch got a null buffer.
 
 ## Flags that differ from October
 
@@ -104,23 +117,39 @@ U250 cycles. "Before" is the third pull request. The convolutions and matmuls ha
 
 ResNet's output is bit-identical. Only its last shortcut addition compiles to different code. TinyLlama, SmolVLA and every kernel compile to the same code as before.
 
+## Cycles for max pools and rounded additions
+
+U250 cycles, warm. All match NumPy bit for bit. The additions use the rounding flag, and their NumPy reference rounds each input as Gemmini does.
+
+| Case | Before | After |
+|---|---|---|
+| Max pool 3x3, stride 2, 114x114x64 (ResNet's) | 29,002,756 | 686,084 |
+| Max pool 2x2, stride 2, 16x16x16 | 139,509 | 40,118 |
+| Max pool 3x3, stride 1, 13x200x20 | 6,524,273 | 105,137 |
+| Max pool 3x3, stride 3, 31x9x33 | 192,005 | 41,735 |
+| Max pool 2x2, stride 1, 56x56x128 | 36,156,788 | 441,484 |
+| Scaled addition, 56x56x256 | 19,190,393 | 486,481 |
+| Scaled addition, 14x14x1024 | 10,747,061 | 138,031 |
+| Scaled addition, 7x37 | 64,860 | 44,670 |
+
 ## Checks
 
 - 24 of 24 canonical kernels match NumPy bit for bit on F2.
-- 40 of 40 matmul, convolution and attention kernels match on Spike with the latest build, and on the U250 with the build before it.
+- 40 of 40 matmul, convolution and attention kernels match on the U250 with the latest build.
+- 19 batch matmul cases and 12 matmul shapes from TinyLlama and SmolVLA match on the U250. `gen_batch.py` and `gen_shapes.py` in `scripts/kern/` write them. The batch cases cover uneven sizes, a nonzero start, rescales, ReLU, a transposed result and unrolled sources in any order.
 - 32 of 32 elementwise, sum and pool kernels match on F2 with the latest build.
 - ResNet and TinyLlama outputs are bit-identical before and after the latest speedups.
 - 8 convolution endings, 7 shapes, 14 ReLU spellings, 7 plain variants, 10 zero points and 10 int8 steps match NumPy bit for bit on Spike with the latest build. They are in `scripts/models/` under `tails`, `shapes`, `relu`, `plain`, `zp` and `steps`. All of them also match on the U250. The shapes and plain variants ran there with an earlier build.
 - `exact` has 13 cases aimed at the accumulator values where one combined scale rounds differently. The build before this change gets 6 of them wrong. `sums` runs 10 kinds of addition over all 65,536 pairs. Both match on Spike and on the U250.
 - `scripts/models/zp/stress.cpp` simulates 36,000 random scales at every accumulator value near a rounding boundary. None of its 139 million results is wrong. One combined scale gets 30,948 of them wrong.
 - The convolution and cleanup changes leave the generated assembly the same for all three models and for every kernel except `nconv_28_128_nobias_B`, which now uses the convolution loop.
-- 30 of 30 plugin lit tests pass. `translate-to-llvmir` had never run. Its input did not parse, and `mlir-translate` does not know the Gemmini dialect. It now translates through `iree-opt` and the plugin.
+- 37 of 37 plugin lit tests pass, and so do three of IREE's own tests around the changed passes. `translate-to-llvmir` had never run. Its input did not parse, and `mlir-translate` does not know the Gemmini dialect. It now translates through `iree-opt` and the plugin.
 - TinyLlama and SmolVLA miss the 0.001 tolerance against PyTorch, and so does IREE on x86 without Gemmini. [F2.md](F2.md) has the details.
 
 ## Not done
 
-- One of SmolVLA's two attention matmuls costs 2.9 cycles per multiply, against 2.0 for the other, because it reads its second matrix by column.
-- There is no Merlin comparison here. U250 and F2 cycles differ, so compare both compilers on one FPGA.
-- `--iree-gemmini-round-residual-operands` stays off. It moves some shortcut additions to Gemmini, but it rounds twice and changes the output.
+- SmolVLA's attention value matmul reads its second matrix by column. Transposing it first was tried and left out. On the U250 a 1024x64x1024 fp32 matmul went from 188.8M to 181.8M cycles, 4%. Rocket needs 31 instructions for every 16 multiplies in either layout, so cache misses are the smaller part.
+- ResNet's input conversion, padding copies and one bias broadcast stay on Rocket, 20.5M of the 51.9M cycles in the last traced run.
+- TinyLlama's fp32 output layer stays on Rocket, because this Gemmini has no float datapath.
 
 `scripts/` holds the scripts as run. They contain absolute paths from the machine they ran on.

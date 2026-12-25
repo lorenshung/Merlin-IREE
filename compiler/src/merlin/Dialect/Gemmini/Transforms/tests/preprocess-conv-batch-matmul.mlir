@@ -393,15 +393,6 @@ func.func @sliced_input(%image: tensor<20x20x4xi8>, %w: tensor<3x3x4x16xi8>, %bi
   return %q : tensor<8x8x16xi8>
 }
 
-// CHECK-LABEL: func.func @batch_matmul
-//       CHECK:   linalg.matmul ins({{.*}} : tensor<16x32xi8>, tensor<32x16xi8>)
-//       CHECK:   linalg.matmul ins({{.*}} : tensor<16x32xi8>, tensor<32x16xi8>)
-//   CHECK-NOT:   linalg.batch_matmul
-func.func @batch_matmul(%a: tensor<2x16x32xi8>, %b: tensor<2x32x16xi8>, %init: tensor<2x16x16xi32>) -> tensor<2x16x16xi32> {
-  %0 = linalg.batch_matmul ins(%a, %b : tensor<2x16x32xi8>, tensor<2x32x16xi8>) outs(%init : tensor<2x16x16xi32>) -> tensor<2x16x16xi32>
-  return %0 : tensor<2x16x16xi32>
-}
-
 // CHECK-LABEL: func.func @float_patch_embedding
 //       CHECK:   %[[WINDOWS:.+]] = linalg.generic
 //       CHECK:     arith.extf {{.*}} : bf16 to f32

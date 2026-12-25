@@ -61,6 +61,7 @@ iree_cc_library(
   iree::compiler::Codegen::Dialect::CPU::IR::IREECPUDialect
   iree::compiler::Codegen::Dialect::Codegen::IR::IREECodegenDialect
   iree::compiler::Dialect::HAL::IR::IR
+  MLIRAffineDialect
   MLIRArithDialect
   MLIRFuncDialect
   MLIRIR
@@ -68,11 +69,15 @@ iree_cc_library(
   MLIRLLVMDialect
   MLIRMemRefDialect
   MLIRSCFDialect
+  MLIRSCFTransforms
   MLIRQueryMatcher
   MLIRLinalgDialect
+  MLIRLinalgTransforms
   MLIRMathDialect
   MLIRPass
   MLIRTensorDialect
+  MLIRTensorTransforms
+  MLIRTransformUtils
   MLIRTransforms
   PUBLIC)
 

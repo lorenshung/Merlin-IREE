@@ -14,9 +14,14 @@
 
 namespace mlir::iree_compiler::Gemmini {
 
-static bool isElementwiseOnTensors(linalg::GenericOp generic) {
+static bool computesEachElement(linalg::GenericOp generic) {
 	return generic.hasPureTensorSemantics() && generic.getNumResults() == 1 &&
 		generic.getNumParallelLoops() == generic.getNumLoops() &&
+		generic.getIndexingMapsArray().back().isIdentity();
+}
+
+static bool isElementwiseOnTensors(linalg::GenericOp generic) {
+	return computesEachElement(generic) &&
 		llvm::all_of(generic.getIndexingMapsArray(),
 			[](AffineMap map) { return map.isIdentity(); });
 }
@@ -31,7 +36,7 @@ static Value getProducedScalar(BlockArgument arg) {
 		return nullptr;
 	Value tensor = reader.getDpsInputs()[arg.getArgNumber()];
 	auto producer = tensor.getDefiningOp<linalg::GenericOp>();
-	return producer && tensor.hasOneUse() && isElementwiseOnTensors(producer)
+	return producer && tensor.hasOneUse() && computesEachElement(producer)
 		? producer.getBody()->getTerminator()->getOperand(0)
 		: nullptr;
 }
@@ -214,23 +219,44 @@ Value lookUpInt8(OpBuilder &b, Location loc, Value table, Value x) {
 	return b.create<tensor::ExtractOp>(loc, table, index);
 }
 
+static std::optional<float> evaluateAt(
+	Value value, const Int8Function &function, int x, int y) {
+	llvm::SmallDenseMap<Value, float> known;
+	known[function.inputs[0]] = x;
+	known[function.inputs[1]] = y;
+	return evaluate(value, known);
+}
+
+/// The sum of both inputs before anything rounds it. Null if there is none.
+static Value getUnroundedSum(const Int8Function &function) {
+	if (function.inputs.size() != 2)
+		return nullptr;
+	// ops lists each op before its operands, so this starts at the inputs.
+	for (Operation *op : llvm::reverse(function.ops)) {
+		if (!isa<math::RoundEvenOp>(op))
+			continue;
+		Value sum = op->getOperand(0);
+		std::optional<float> zero = evaluateAt(sum, function, 0, 0);
+		std::optional<float> x = evaluateAt(sum, function, 64, 0);
+		std::optional<float> y = evaluateAt(sum, function, 0, 64);
+		if (zero && x && y && *x != *zero && *y != *zero)
+			return sum;
+	}
+	return nullptr;
+}
+
 std::optional<ShiftedSum> fitShiftedSum(
 	const Int8Function &function, ArrayRef<int8_t> table) {
-	// ops lists each op before its operands, so this finds the last rounding.
-	auto round = llvm::find_if(function.ops, llvm::IsaPred<math::RoundEvenOp>);
-	if (function.inputs.size() != 2 || round == function.ops.end())
+	Value unrounded = getUnroundedSum(function);
+	if (!unrounded)
 		return std::nullopt;
-	auto unrounded = [&](int x, int y) {
-		llvm::SmallDenseMap<Value, float> known;
-		known[function.inputs[0]] = x;
-		known[function.inputs[1]] = y;
-		return evaluate((*round)->getOperand(0), known);
-	};
 	SmallVector<double> first, second;
 	double largest = 1;
 	for (int i = 0; i < 256; ++i) {
-		std::optional<float> x = unrounded(static_cast<int8_t>(i), 0);
-		std::optional<float> y = unrounded(0, static_cast<int8_t>(i));
+		std::optional<float> x =
+			evaluateAt(unrounded, function, static_cast<int8_t>(i), 0);
+		std::optional<float> y =
+			evaluateAt(unrounded, function, 0, static_cast<int8_t>(i));
 		if (!x || !y)
 			return std::nullopt;
 		first.push_back(*x);
@@ -280,6 +306,48 @@ Value createShiftedSum(OpBuilder &b, Location loc, const ShiftedSum &sum,
 
 static float roundAndClip(float value) {
 	return std::fmin(std::fmax(std::nearbyintf(value), -128.0f), 127.0f);
+}
+
+std::optional<ScaledSum> fitRoundedSum(
+	const Int8Function &function, ArrayRef<int8_t> table) {
+	Value unrounded = getUnroundedSum(function);
+	if (!unrounded)
+		return std::nullopt;
+	ScaledSum sum{*evaluateAt(unrounded, function, 64, 0) / 64,
+		*evaluateAt(unrounded, function, 0, 64) / 64,
+		*llvm::min_element(table) >= 0};
+	// matchInt8Sum splits the scales between load and store like this.
+	double largest = std::max(
+		{1.0, std::abs((double)sum.first), std::abs((double)sum.second)});
+	float first = sum.first / largest, second = sum.second / largest;
+	for (auto [i, wanted] : llvm::enumerate(table)) {
+		float v = roundAndClip(static_cast<int8_t>(i >> 8) * first) +
+			roundAndClip(static_cast<int8_t>(i) * second);
+		v = roundAndClip(v * static_cast<float>(largest));
+		if (sum.relu)
+			v = std::fmax(v, 0.0f);
+		if (std::abs(v - wanted) > kMaxRoundedSumError)
+			return std::nullopt;
+	}
+	return sum;
+}
+
+/// The body that computes `sum` in f32, which matchInt8Sum recognizes.
+static Value createScaledSum(
+	OpBuilder &b, Location loc, Value x, Value y, const ScaledSum &sum) {
+	auto constant = [&](float value) -> Value {
+		return b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(value));
+	};
+	auto scale = [&](Value v, float factor) -> Value {
+		v = b.create<arith::SIToFPOp>(loc, b.getF32Type(), v);
+		return b.create<arith::MulFOp>(loc, v, constant(factor));
+	};
+	Value v =
+		b.create<arith::AddFOp>(loc, scale(x, sum.first), scale(y, sum.second));
+	v = b.create<math::RoundEvenOp>(loc, v);
+	v = b.create<arith::MaximumFOp>(loc, v, constant(sum.relu ? 0 : -128));
+	v = b.create<arith::MinimumFOp>(loc, v, constant(127));
+	return b.create<arith::FPToSIOp>(loc, x.getType(), v);
 }
 
 bool computes(const ScaledCopy &copy, ArrayRef<int8_t> table) {
@@ -347,9 +415,15 @@ static Value createScaledCopy(
 
 namespace {
 
-static Value getTensor(BlockArgument input) {
-	return cast<linalg::GenericOp>(input.getOwner()->getParentOp())
-		.getDpsInputs()[input.getArgNumber()];
+/// The tensor that holds the scalar `input`. Null if none does.
+static Value getTensor(Value input) {
+	if (auto arg = dyn_cast<BlockArgument>(input))
+		return cast<linalg::GenericOp>(arg.getOwner()->getParentOp())
+			.getDpsInputs()[arg.getArgNumber()];
+	auto owner = cast<linalg::GenericOp>(input.getDefiningOp()->getParentOp());
+	return owner.getBody()->getTerminator()->getOperand(0) == input
+		? owner.getResult(0)
+		: nullptr;
 }
 
 /// The linalg op before `tensor`, whose dispatch IREE fuses this step into.
@@ -360,6 +434,48 @@ static Operation *getFusedProducer(Value tensor) {
 	return tensor.getDefiningOp<linalg::LinalgOp>();
 }
 
+/// How the loops of `generic` index `input`, which may belong to a generic
+/// that only feeds `generic`.
+static AffineMap getMap(Value input, linalg::GenericOp generic) {
+	auto owner = cast<linalg::GenericOp>(input.getParentBlock()->getParentOp());
+	AffineMap map = owner.getIndexingMapsArray().back();
+	if (auto arg = dyn_cast<BlockArgument>(input))
+		map = owner.getIndexingMapsArray()[arg.getArgNumber()];
+	while (owner != generic) {
+		OpOperand &use = *owner.getResult(0).use_begin();
+		owner = cast<linalg::GenericOp>(use.getOwner());
+		map = map.compose(owner.getMatchingIndexingMap(&use));
+	}
+	return map;
+}
+
+// Models often dequantize an i8 value and quantize it again with the same
+// scale.
+struct RemoveInt8IdentityPattern final : OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp generic, PatternRewriter &rewriter) const override {
+		if (!isElementwiseOnTensors(generic))
+			return failure();
+		std::optional<Int8Function> function =
+			matchInt8Function(generic.getBody()->getTerminator()->getOperand(0),
+				/*throughProducers=*/true);
+		if (!function || function->inputs.size() != 1 ||
+			!getMap(function->inputs.front(), generic).isIdentity())
+			return failure();
+		Value tensor = getTensor(function->inputs.front());
+		FailureOr<SmallVector<int8_t>> table = function->tabulate();
+		if (!tensor || failed(table) ||
+			llvm::any_of(llvm::enumerate(*table), [](auto entry) {
+				return static_cast<int8_t>(entry.index()) != entry.value();
+			}))
+			return failure();
+		rewriter.replaceOp(generic, tensor);
+		return success();
+	}
+};
+
 // Rocket takes about 68 cycles to rescale an i8 in f32, and 9 to clamp one.
 struct SimplifyInt8StepPattern final : OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
@@ -367,7 +483,8 @@ struct SimplifyInt8StepPattern final : OpRewritePattern<linalg::GenericOp> {
 	/// Whether `tensor` comes out of a ReLU, usually in a convolution's store.
 	static bool isNonNegative(Value tensor) {
 		while (isa_and_nonnull<tensor::CollapseShapeOp, tensor::ExpandShapeOp,
-			IREE::TensorExt::ComputeBarrierStartOp>(tensor.getDefiningOp()))
+			IREE::TensorExt::ComputeBarrierStartOp,
+			IREE::TensorExt::ComputeBarrierEndOp>(tensor.getDefiningOp()))
 			tensor = tensor.getDefiningOp()->getOperand(0);
 		auto producer = tensor.getDefiningOp<linalg::GenericOp>();
 		return producer && producer.getNumResults() == 1 &&
@@ -382,7 +499,8 @@ struct SimplifyInt8StepPattern final : OpRewritePattern<linalg::GenericOp> {
 			if (!function || function->inputs.size() != 1)
 				continue;
 			auto input = dyn_cast<BlockArgument>(function->inputs.front());
-			if (input && !getFusedProducer(getTensor(input)))
+			if (input && !getFusedProducer(getTensor(input)) &&
+				getMap(input, generic).isIdentity())
 				return function;
 		}
 		return std::nullopt;
@@ -429,29 +547,17 @@ struct SimplifyInt8StepPattern final : OpRewritePattern<linalg::GenericOp> {
 	}
 };
 
-// Rocket takes about 75 cycles to add two scaled i8 values in f32.
-struct TabulateInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
+// Rocket takes about 75 cycles to add two scaled i8 values in f32. Gemmini adds
+// them if they may round first. Otherwise two table lookups replace the f32
+// math.
+struct SimplifyInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
-
-	/// How the loops of `generic` index the tensor behind `input`, which may
-	/// belong to a generic that only feeds `generic`.
-	static AffineMap getMap(BlockArgument input, linalg::GenericOp generic) {
-		auto owner = cast<linalg::GenericOp>(input.getOwner()->getParentOp());
-		AffineMap map = owner.getIndexingMapsArray()[input.getArgNumber()];
-		while (owner != generic) {
-			OpOperand &use = *owner.getResult(0).use_begin();
-			owner = cast<linalg::GenericOp>(use.getOwner());
-			map = map.compose(owner.getMatchingIndexingMap(&use));
-		}
-		return map;
-	}
 
 	LogicalResult matchAndRewrite(
 		linalg::GenericOp generic, PatternRewriter &rewriter) const override {
-		if (!generic.hasPureTensorSemantics() || generic.getNumResults() != 1 ||
-			generic.getNumParallelLoops() != generic.getNumLoops() ||
-			!generic.getIndexingMapsArray().back().isIdentity() ||
-			isStandaloneInt8Sum(generic))
+		if (!computesEachElement(generic) || isStandaloneInt8Sum(generic) ||
+			isa<BlockArgument>(
+				generic.getBody()->getTerminator()->getOperand(0)))
 			return failure();
 		auto type = cast<RankedTensorType>(generic.getResult(0).getType());
 		if (!type.hasStaticShape() || type.getNumElements() < 256)
@@ -463,22 +569,64 @@ struct TabulateInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
 			return failure();
 		SmallVector<Value> tensors;
 		SmallVector<AffineMap> maps;
-		for (Value value : function->inputs) {
-			auto input = dyn_cast<BlockArgument>(value);
-			if (!input || getFusedProducer(getTensor(input)))
-				return failure();
+		for (Value input : function->inputs) {
 			tensors.push_back(getTensor(input));
 			maps.push_back(getMap(input, generic));
 		}
 		maps.push_back(generic.getIndexingMapsArray().back());
+		bool isFused = llvm::any_of(tensors,
+			[](Value tensor) { return !tensor || getFusedProducer(tensor); });
+		bool mayRound = roundsResidualOperands() && maps[0] == maps[1] &&
+			maps[0].isPermutation();
+		if (isFused && !mayRound)
+			return failure();
 		FailureOr<SmallVector<int8_t>> table = function->tabulate();
-		std::optional<ShiftedSum> sum = succeeded(table)
-			? fitShiftedSum(*function, *table)
-			: std::nullopt;
+		if (failed(table))
+			return failure();
+		Location loc = generic.getLoc();
+		if (auto sum =
+				mayRound ? fitRoundedSum(*function, *table) : std::nullopt) {
+			for (auto [input, tensor] : llvm::zip(function->inputs, tensors))
+				if (!tensor)
+					return success(succeeded(splitAfter(input, rewriter)));
+			for (Value &tensor : tensors) {
+				// The addition must not fuse into the dispatch of an operand.
+				if (getFusedProducer(tensor))
+					tensor =
+						rewriter.create<IREE::TensorExt::ComputeBarrierStartOp>(
+							loc, tensor);
+			}
+			// Add in the layout of the operands and transpose the result.
+			auto inputType = cast<RankedTensorType>(tensors[0].getType());
+			Value init = generic.getDpsInits()[0];
+			if (!maps[0].isIdentity())
+				init = rewriter.create<tensor::EmptyOp>(
+					loc, inputType.getShape(), rewriter.getI8Type());
+			auto rounded = rewriter.create<linalg::GenericOp>(loc, inputType,
+				tensors, init, SmallVector<AffineMap>(3, maps[2]),
+				generic.getIteratorTypesArray(),
+				[&](OpBuilder &b, Location l, ValueRange args) {
+					b.create<linalg::YieldOp>(
+						l, createScaledSum(b, l, args[0], args[1], *sum));
+				});
+			if (maps[0].isIdentity()) {
+				rewriter.replaceOp(generic, rounded);
+				return success();
+			}
+			rewriter.replaceOpWithNewOp<linalg::GenericOp>(generic, type,
+				rounded.getResult(0), generic.getDpsInits()[0],
+				ArrayRef<AffineMap>{maps[0], maps[2]},
+				generic.getIteratorTypesArray(),
+				[](OpBuilder &b, Location l, ValueRange args) {
+					b.create<linalg::YieldOp>(l, args[0]);
+				});
+			return success();
+		}
+		std::optional<ShiftedSum> sum =
+			isFused ? std::nullopt : fitShiftedSum(*function, *table);
 		if (!sum)
 			return failure();
 
-		Location loc = generic.getLoc();
 		Value first = rewriter.create<arith::ConstantOp>(
 			loc, rewriter.getI32TensorAttr(sum->first));
 		Value second = rewriter.create<arith::ConstantOp>(
@@ -497,8 +645,8 @@ struct TabulateInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
 } // namespace
 
 void populateInt8TablePatterns(RewritePatternSet &patterns) {
-	patterns.add<SimplifyInt8StepPattern, TabulateInt8SumPattern>(
-		patterns.getContext());
+	patterns.add<RemoveInt8IdentityPattern, SimplifyInt8StepPattern,
+		SimplifyInt8SumPattern>(patterns.getContext());
 }
 
 } // namespace mlir::iree_compiler::Gemmini

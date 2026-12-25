@@ -1,15 +1,19 @@
 # Core ATen op coverage, IREE and Merlin
 
-IREE's plugin places 30 of the 193 core ATen overloads on Gemmini. Merlin places 57. October's plugin placed 4.
+Merlin places 57 of the 193 core ATen overloads on Gemmini. How many of those 57 IREE places depends on who writes the test program.
 
-| | IREE, October | IREE, fixed | Merlin |
-|---|---|---|---|
-| Overloads placed on Gemmini | 4 | 30 | 57 |
-| Overloads that compile, any device | not measured | 186 of 193 | not measured here |
+| Of Merlin's 57 overloads, placed on Gemmini | IREE, October | IREE before this change | IREE now | Merlin |
+|---|---|---|---|---|
+| Programs written for IREE | 4 | 30 | 30 | not run |
+| Merlin's own test programs | 2 | 3 | 20 | 57 |
 
-Merlin's 57 comes from its own results table. Both counts use int8 forms, because this Gemmini has no float datapath.
+An overload counts if its code has at least one Gemmini instruction. Quote both rows. Across all 193 overloads, 186 compile for some device.
 
-## What IREE places on Gemmini
+Of Merlin's 57 programs, 54 compile and all 54 return the exact reference on Spike. `col2im`, `convolution_backward` and `flip` stop IREE with an assertion, "nonpositive multiplying coefficient", and did in October too.
+
+Merlin's programs are small and already partly lowered. Its `convolution` arrives as gathered windows and a matmul with widened inputs. IREE fuses the windows into the matmul, which then runs on Rocket. IREE does run ordinary convolutions on Gemmini, as in ResNet.
+
+## What IREE places on Gemmini, in programs written for it
 
 - **Matrix ops:** `mm`, `addmm`, `bmm`, `convolution`, `convolution_backward`
 - **Elementwise ops:** `add`, `sub`, `neg`, `relu`, `mul.Scalar`, `div.Scalar`, with the `Scalar` forms of `add` and `sub`
@@ -68,7 +72,7 @@ The lowering now issues a fence between the overwriting loads and the accumulati
 
 ## How it was measured
 
-- **Gemmini placement.** `scripts/ops/gen57.py` writes one int8 `linalg` program for each of Merlin's 57 overloads. `scripts/ops/run.sh` compiles it and counts Gemmini instructions in the assembly. An op counts if there is at least one. These programs were written for IREE, so they are not Merlin's test programs.
+- **Gemmini placement.** `scripts/ops/gen57.py` writes one int8 `linalg` program for each of Merlin's 57 overloads. `scripts/ops/run.sh` compiles it and counts Gemmini instructions in the assembly. An op counts if there is at least one. `scripts/ops/own57.py` converts Merlin's own 57 programs, and `scripts/ops/count.sh` counts them the same way. One of them, `copy`, has IR that MLIR rejects. The script adds the missing widening.
 - **Correct results.** The kernels above cover the elementwise ops, `sum` and 2D average pooling. Means, 1D and 3D pools, adaptive pools and `col2im` are confirmed only to compile to Gemmini code.
 - **Compile count.** The 193 fp32 captures from Merlin's op suite, compiled for RV64GC with the plugin enabled. None of them uses Gemmini, because they are fp32.
 - **Host results.** 174 of the 193 captures match the PyTorch values on an x86 host. The other 19 include compile failures, ops with undefined output such as `empty`, and cases the test script does not handle.

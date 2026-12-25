@@ -40,12 +40,14 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "llvm/ADT/SmallBitVector.h"
 
 using namespace mlir;
 
@@ -410,6 +412,54 @@ struct ConvertDequantMaxPoolQuantPattern final
 		if (padOp)
 			rewriter.eraseOp(padOp);
 		rewriter.eraseOp(dequantOp);
+		return success();
+	}
+};
+
+// Gemmini stores channels last. A max pool from PyTorch writes channels first,
+// and a copy on Rocket then moves them.
+struct StorePoolChannelsLastPattern final
+	: OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp transpose, PatternRewriter &rewriter) const override {
+		std::optional<AffineMap> order = matchPermutationOnly(transpose);
+		if (!order || order->getNumDims() != 3 || !order->isPermutation())
+			return failure();
+		Value stored = transpose.getDpsInputs()[0];
+		auto pool = stored.getDefiningOp<linalg::GenericOp>();
+		if (!pool || !stored.hasOneUse() || pool.getNumLoops() != 5 ||
+			pool.getNumDpsInits() != 1 ||
+			!isa<arith::MaxSIOp>(pool.getBody()->front()) ||
+			pool.getIndexingMapsArray().back() !=
+				AffineMap::getMultiDimIdentityMap(5, getContext())
+					.getMajorSubMap(3))
+			return failure();
+		auto fill = pool.getDpsInits()[0].getDefiningOp<linalg::FillOp>();
+		if (!fill)
+			return failure();
+
+		Location loc = pool.getLoc();
+		auto type = cast<RankedTensorType>(transpose.getResult(0).getType());
+		Value empty = rewriter.create<tensor::EmptyOp>(
+			loc, type.getShape(), type.getElementType());
+		Value init =
+			rewriter.create<linalg::FillOp>(loc, fill.getInputs()[0], empty)
+				.getResult(0);
+		SmallVector<AffineExpr> dims(order->getResults());
+		dims.push_back(rewriter.getAffineDimExpr(3));
+		dims.push_back(rewriter.getAffineDimExpr(4));
+		SmallVector<AffineMap> maps;
+		for (AffineMap map : pool.getIndexingMapsArray())
+			maps.push_back(map.replaceDimsAndSymbols(dims, {}, 5, 0));
+		maps.back() = rewriter.getMultiDimIdentityMap(5).getMajorSubMap(3);
+		auto last = rewriter.create<linalg::GenericOp>(loc, type,
+			pool.getDpsInputs(), init, maps, pool.getIteratorTypesArray());
+		rewriter.inlineRegionBefore(
+			pool.getRegion(), last.getRegion(), last.getRegion().begin());
+		rewriter.replaceOp(transpose, last);
+		rewriter.eraseOp(pool);
 		return success();
 	}
 };
@@ -1685,6 +1735,8 @@ struct SplitBatchMatmulPattern final
 			if (!type.hasStaticShape() || !type.getElementType().isInteger(width))
 				return failure();
 		}
+		if (fitsBatchLoop(cast<ShapedType>(operands[2].getType())))
+			return failure();
 
 		Location loc = batched.getLoc();
 		Attribute zero = rewriter.getIndexAttr(0), one = rewriter.getIndexAttr(1);
@@ -1716,6 +1768,110 @@ struct SplitBatchMatmulPattern final
 				loc, product, result, offsets, getSizes(outType), strides);
 		}
 		rewriter.replaceOp(batched, result);
+		return success();
+	}
+};
+
+// Some frontends unroll a batch matmul into one matmul per batch. IREE would
+// then dispatch each of them separately.
+struct MergeUnrolledBatchMatmulPattern final
+	: OpRewritePattern<tensor::InsertSliceOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		tensor::InsertSliceOp last, PatternRewriter &rewriter) const override {
+		RankedTensorType outType = last.getDestType();
+		if (!fitsBatchLoop(outType) || !outType.getElementType().isInteger(32))
+			return failure();
+		int64_t batches = outType.getDimSize(0);
+		llvm::SmallBitVector seen(batches);
+		Value lhs, rhs, start;
+		Value dest = last.getResult();
+		for (int64_t i = 0; i < batches; ++i) {
+			auto insert = dest.getDefiningOp<tensor::InsertSliceOp>();
+			if (!insert || (insert != last && !insert->hasOneUse()))
+				return failure();
+			std::optional<int64_t> batch = getBatch(insert, outType);
+			auto product = insert.getSource().getDefiningOp<linalg::MatmulOp>();
+			if (!batch || seen.test(*batch) || !product || !product->hasOneUse() ||
+				product.hasUserDefinedMaps())
+				return failure();
+			seen.set(*batch);
+			auto fill =
+				product.getDpsInits()[0].getDefiningOp<linalg::FillOp>();
+			if (!fill || !takeSame(start, fill.getInputs()[0]) ||
+				!takeBatch(lhs, product.getDpsInputs()[0], *batch, batches) ||
+				!takeBatch(rhs, product.getDpsInputs()[1], *batch, batches))
+				return failure();
+			dest = insert.getDest();
+		}
+
+		Location loc = last.getLoc();
+		Value empty = rewriter.create<tensor::EmptyOp>(
+			loc, outType.getShape(), outType.getElementType());
+		Value init =
+			rewriter.create<linalg::FillOp>(loc, start, empty).getResult(0);
+		rewriter.replaceOpWithNewOp<linalg::BatchMatmulOp>(
+			last, outType, ValueRange{lhs, rhs}, init);
+		return success();
+	}
+
+  private:
+	static bool takeSame(Value &known, Value value) {
+		if (!known)
+			known = value;
+		return known == value;
+	}
+
+	template <typename SliceOp>
+	static std::optional<int64_t> getBatch(
+		SliceOp slice, RankedTensorType whole) {
+		SmallVector<int64_t> sizes(whole.getShape());
+		sizes[0] = 1;
+		if (!slice.hasUnitStride() || slice.getStaticSizes() != ArrayRef(sizes))
+			return std::nullopt;
+		ArrayRef<int64_t> offsets = slice.getStaticOffsets();
+		if (ShapedType::isDynamic(offsets[0]) || offsets[1] != 0 ||
+			offsets[2] != 0)
+			return std::nullopt;
+		return offsets[0];
+	}
+
+	static bool takeBatch(
+		Value &known, Value operand, int64_t batch, int64_t batches) {
+		auto slice = operand.getDefiningOp<tensor::ExtractSliceOp>();
+		if (!slice || !slice.getSourceType().getElementType().isInteger(8) ||
+			slice.getSourceType().getRank() != 3 ||
+			!slice.getSourceType().hasStaticShape() ||
+			slice.getSourceType().getDimSize(0) != batches ||
+			getBatch(slice, slice.getSourceType()) != batch)
+			return false;
+		return takeSame(known, slice.getSource());
+	}
+};
+
+// torch.bmm arrives as a linalg.generic.
+struct NameBatchMatmulPattern final : OpRewritePattern<linalg::GenericOp> {
+	using OpRewritePattern::OpRewritePattern;
+
+	LogicalResult matchAndRewrite(
+		linalg::GenericOp op, PatternRewriter &rewriter) const override {
+		if (!op.hasPureTensorSemantics() || op.getNumLoops() != 4 ||
+			!linalg::isaContractionOpInterface(op) ||
+			!isa<IntegerType>(getElementTypeOrSelf(op.getResult(0))) ||
+			llvm::any_of(*op.getBody(), llvm::IsaPred<arith::ExtUIOp>))
+			return failure();
+		AffineExpr b, m, n, k;
+		bindDims(getContext(), b, m, n, k);
+		SmallVector<AffineMap> maps;
+		for (auto [row, column] :
+			{std::pair(m, k), std::pair(k, n), std::pair(m, n)})
+			maps.push_back(
+				AffineMap::get(4, 0, {b, row, column}, getContext()));
+		if (op.getIndexingMapsArray() != maps)
+			return failure();
+		rewriter.replaceOpWithNewOp<linalg::BatchMatmulOp>(
+			op, op.getResultTypes(), op.getDpsInputs(), op.getDpsInits());
 		return success();
 	}
 };
@@ -1914,7 +2070,84 @@ struct SumToMatmulPattern final : OpInterfaceRewritePattern<linalg::LinalgOp> {
 	}
 };
 
-// IREE otherwise collapses the loops later and drops the compilation info.
+/// Merges the steps of an int8 sum into one op. Frontends write the widening,
+/// the addition, the clip and the narrowing as an op each.
+static void fuseInt8SumSteps(FunctionOpInterface func) {
+	SetVector<linalg::GenericOp> generics;
+	func.walk([&](linalg::GenericOp op) {
+		if (op.hasPureTensorSemantics() && op.getNumResults() == 1 &&
+			op.getNumLoops() == op.getNumParallelLoops())
+			generics.insert(op);
+	});
+	IRRewriter rewriter(func.getContext());
+	while (!generics.empty()) {
+		linalg::GenericOp last = generics.pop_back_val();
+		if (matchInt8Sum(last))
+			continue;
+		// An i8 value between two steps is a rounding that must stay.
+		SetVector<Operation *> steps;
+		steps.insert(last);
+		for (unsigned i = 0; i < steps.size(); ++i)
+			for (OpOperand *input :
+				cast<linalg::GenericOp>(steps[i]).getDpsInputOperands()) {
+				auto step = input->get().getDefiningOp<linalg::GenericOp>();
+				if (step && generics.contains(step) &&
+					step->getBlock() == last->getBlock() &&
+					!getElementTypeOrSelf(input->get()).isInteger(8) &&
+					linalg::areElementwiseOpsFusable(input) &&
+					llvm::all_of(step->getUsers(),
+						[&](Operation *user) { return steps.contains(user); }))
+					steps.insert(step);
+			}
+		if (steps.size() == 1)
+			continue;
+
+		// Fuse a copy, so that a chain that is not a sum stays as it was.
+		rewriter.setInsertionPoint(last);
+		SmallVector<Operation *> ordered = steps.takeVector();
+		llvm::sort(ordered,
+			[](Operation *a, Operation *b) { return a->isBeforeInBlock(b); });
+		IRMapping copies;
+		for (Operation *step : ordered)
+			rewriter.clone(*step, copies);
+		auto fused =
+			cast<linalg::GenericOp>(copies.lookup(last.getOperation()));
+		// Going backwards, each step's only reader has already been fused.
+		SmallVector<Operation *> leftover;
+		for (Operation *step : llvm::reverse(ArrayRef(ordered).drop_back())) {
+			Operation *copy = copies.lookup(step);
+			SmallVector<OpOperand *> inputs = fused.getDpsInputOperands();
+			auto input = llvm::find_if(inputs, [&](OpOperand *input) {
+				return input->get().getDefiningOp() == copy;
+			});
+			FailureOr<linalg::ElementwiseOpFusionResult> result = failure();
+			if (input != inputs.end())
+				result = linalg::fuseElementwiseOps(rewriter, *input);
+			if (succeeded(result)) {
+				rewriter.eraseOp(fused);
+				fused = cast<linalg::GenericOp>(result->fusedOp);
+			}
+			if (copy->use_empty())
+				rewriter.eraseOp(copy);
+			else
+				leftover.push_back(copy);
+		}
+		bool isSum = matchInt8Sum(fused).has_value();
+		if (isSum)
+			rewriter.replaceAllUsesWith(last.getResult(0), fused.getResult(0));
+		else
+			rewriter.eraseOp(fused);
+		for (Operation *copy : leftover)
+			rewriter.eraseOp(copy);
+		if (!isSum)
+			continue;
+		for (Operation *step : llvm::reverse(ordered)) {
+			generics.remove(cast<linalg::GenericOp>(step));
+			rewriter.eraseOp(step);
+		}
+	}
+}
+
 struct FlattenInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
 	using OpRewritePattern::OpRewritePattern;
 
@@ -1928,10 +2161,15 @@ struct FlattenInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
 		Location loc = op.getLoc();
 		SmallVector<ReassociationIndices> all{
 			llvm::to_vector(llvm::seq<int64_t>(op.getNumLoops()))};
+		// IREE otherwise moves the reshapes into the sum, which drops its
+		// compilation info.
 		SmallVector<Value> flat;
 		for (Value operand : op->getOperands())
 			flat.push_back(
 				rewriter.create<tensor::CollapseShapeOp>(loc, operand, all));
+		for (Value &input : MutableArrayRef(flat).drop_back())
+			input = rewriter.create<IREE::TensorExt::ComputeBarrierStartOp>(
+				loc, input);
 		SmallVector<AffineMap> maps(
 			flat.size(), rewriter.getMultiDimIdentityMap(1));
 		auto sum = rewriter.create<linalg::GenericOp>(loc, flat.back().getType(),
@@ -1939,8 +2177,10 @@ struct FlattenInt8SumPattern final : OpRewritePattern<linalg::GenericOp> {
 			ArrayRef{utils::IteratorType::parallel});
 		rewriter.inlineRegionBefore(
 			op.getRegion(), sum.getRegion(), sum.getRegion().begin());
+		Value ended = rewriter.create<IREE::TensorExt::ComputeBarrierEndOp>(
+			loc, sum.getResult(0));
 		rewriter.replaceOpWithNewOp<tensor::ExpandShapeOp>(
-			op, op->getResult(0).getType(), sum.getResult(0), all);
+			op, op->getResult(0).getType(), ended, all);
 		return success();
 	}
 };
@@ -2140,6 +2380,7 @@ struct GemminiPreprocessPass final
 	}
 
 	void runOnOperation() override {
+		fuseInt8SumSteps(getOperation());
 		RewritePatternSet stores(&getContext());
 		populateReluNormalizationPatterns(stores);
 		if (failed(applyPatternsGreedily(getOperation(), std::move(stores))))
@@ -2159,13 +2400,12 @@ struct GemminiPreprocessPass final
 		// back when the simple matmul+rescale match fails.
 		patterns.add<FoldInexactTruncFConstant,
 			FlattenPointwiseConvToMatmulPattern,
-			GatherConvWindowsToMatmulPattern, SplitBatchMatmulPattern,
+			GatherConvWindowsToMatmulPattern, NameBatchMatmulPattern,
+			MergeUnrolledBatchMatmulPattern, SplitBatchMatmulPattern,
 			SumToMatmulPattern, FlattenInt8SumPattern,
-			TransposeFloatWeightsPattern, GatherInt8AsWordsPattern,
-			PadInt8AsWordsPattern,
-			ConvertDequantMaxPoolQuantPattern,
-			FoldF32BiasQDQIntoI32MatmulPattern,
-			SinkExpandPastI32QDQPattern,
+			TransposeFloatWeightsPattern, GatherInt8AsWordsPattern, PadInt8AsWordsPattern,
+			ConvertDequantMaxPoolQuantPattern, StorePoolChannelsLastPattern,
+			FoldF32BiasQDQIntoI32MatmulPattern, SinkExpandPastI32QDQPattern,
 			MaterializeBTransposeAsLinalgTransposePattern,
 			FuseBroadcastIntoBiasAddPattern,
 			FlattenMatmulLike4DToMatmulPattern>(&getContext());

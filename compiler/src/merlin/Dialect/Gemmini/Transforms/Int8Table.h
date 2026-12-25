@@ -59,6 +59,18 @@ std::optional<ShiftedSum> fitShiftedSum(
 Value createShiftedSum(OpBuilder &b, Location loc, const ShiftedSum &sum,
 	Value first, Value second);
 
+/// The scales a and b of clip(round(x * a + y * b)).
+struct ScaledSum {
+	float first, second;
+	bool relu;
+};
+
+/// Finds scales for which Gemmini, which rounds x * a and y * b before it adds
+/// them, stays within kMaxRoundedSumError of `table` for all pairs of inputs.
+constexpr int kMaxRoundedSumError = 2;
+std::optional<ScaledSum> fitRoundedSum(
+	const Int8Function &function, ArrayRef<int8_t> table);
+
 /// Replaces int8 elementwise steps on tensors with one pass through Gemmini's
 /// accumulator, or else with 256-entry tables.
 void populateInt8TablePatterns(RewritePatternSet &patterns);

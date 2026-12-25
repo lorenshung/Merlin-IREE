@@ -1,3 +1,24 @@
+diff --git a/third_party/iree_bar/compiler/plugins/target/LLVMCPU/LLVMTargetOptions.cpp b/third_party/iree_bar/compiler/plugins/target/LLVMCPU/LLVMTargetOptions.cpp
+index d4ba1d6..87035d2 100644
+--- a/third_party/iree_bar/compiler/plugins/target/LLVMCPU/LLVMTargetOptions.cpp
++++ b/third_party/iree_bar/compiler/plugins/target/LLVMCPU/LLVMTargetOptions.cpp
+@@ -402,10 +402,15 @@ createTargetMachine(const LLVMTarget &target) {
+     return nullptr;
+   }
+   llvm::Triple triple(target.getTriple());
++  llvm::TargetOptions options = target.llvmTargetOptions;
++  // Scalar RISC-V cores such as Rocket fetch 4 bytes at a time. A compressed
++  // loop that starts 2 bytes off pays for an extra fetch on every iteration.
++  if (triple.isRISCV() && options.LoopAlignment == 0)
++    options.LoopAlignment = 4;
+   std::unique_ptr<llvm::TargetMachine> machine(llvmTarget->createTargetMachine(
+       triple, target.getCpu() /* cpu e.g k8 */,
+       target.getCpuFeatures() /* cpu features e.g avx512f */,
+-      target.llvmTargetOptions, llvm::Reloc::Model::PIC_, {},
++      options, llvm::Reloc::Model::PIC_, {},
+       target.codeGenOptLevel,
+       /*JIT=*/false));
+   return machine;
 diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/Common/MathTransform.cpp b/third_party/iree_bar/compiler/src/iree/compiler/Codegen/Common/MathTransform.cpp
 index 532730a..5819f4f 100644
 --- a/third_party/iree_bar/compiler/src/iree/compiler/Codegen/Common/MathTransform.cpp
@@ -121,6 +142,154 @@ index 220f9fa..35d07ca 100644
  // Silently bail in the case of no root op.
  func.func @silently_bail_no_root_op(%arg0: tensor<1x2x1x2xi8>, %arg1: tensor<1x2x4x2xi8>, %arg2: tensor<1x1x1x4xi32>) -> tensor<1x1x1x4xi32> {
    %c1794_i32 = arith.constant 1794 : i32
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/FoldGlobals.cpp b/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/FoldGlobals.cpp
+index 731bb73..ad87874 100644
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/FoldGlobals.cpp
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/FoldGlobals.cpp
+@@ -90,13 +90,12 @@ static bool inlineConstantGlobalStores(GlobalTable &globalTable) {
+     // Check if the constant value type is compatible with the global type.
+     // util.buffer.constant operations have tensor-typed attributes but produce
+     // !util.buffer results. We can't fold the tensor attribute into a buffer-
+-    // typed global's initial_value.
+-    if (auto typedAttr = dyn_cast<TypedAttr>(constantValue)) {
+-      if (typedAttr.getType() != global.op.getGlobalType()) {
+-        // Type mismatch - don't fold. The value will be stored in an
+-        // initializer instead.
+-        return GlobalAction::PRESERVE;
+-      }
++    // typed global's initial_value. Composite attributes have no type at all.
++    auto typedAttr = dyn_cast<TypedAttr>(constantValue);
++    if (!typedAttr || typedAttr.getType() != global.op.getGlobalType()) {
++      // Type mismatch - don't fold. The value will be stored in an
++      // initializer instead.
++      return GlobalAction::PRESERVE;
+     }
+ 
+     // Propagate constant into the initial value. Note that there may have been
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/test/combine_initializers.mlir b/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/test/combine_initializers.mlir
+index 3cec51f..86931d2 100644
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/test/combine_initializers.mlir
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/test/combine_initializers.mlir
+@@ -639,3 +639,26 @@ util.global private @non_mat2 = #util.byte_pattern<6> : i32
+ // CHECK-NEXT: util.global private @g1 = 9 : i32
+ util.global private @g1 = 9 : i32
+ // CHECK-NOT: util.initializer
++
++// -----
++
++// Tests that initializers of the inline HAL execution models are combined.
++
++util.global private @executable : !hal.executable
++util.global private @buffer : !util.buffer
++// CHECK-COUNT-1: util.initializer
++//         CHECK: hal_loader.executable.load
++//         CHECK: hal_inline.buffer.allocate
++//     CHECK-NOT: util.initializer
++util.initializer {
++  %data = util.buffer.constant : !util.buffer = dense<1> : vector<1xi8>
++  %executable = hal_loader.executable.load format("embedded-elf-riscv_64") data(%data) : !hal.executable
++  util.global.store %executable, @executable : !hal.executable
++  util.return
++}
++util.initializer {
++  %c64 = arith.constant 64 : index
++  %buffer, %storage = hal_inline.buffer.allocate alignment(%c64) : !hal.buffer{%c64} in !util.buffer
++  util.global.store %storage, @buffer : !util.buffer
++  util.return
++}
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/test/fold_globals.mlir b/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/test/fold_globals.mlir
+index 94bd1be..2432902 100644
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/test/fold_globals.mlir
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Dialect/Util/Transforms/test/fold_globals.mlir
+@@ -326,3 +326,22 @@ util.func @use_typed() -> !util.list<i32> {
+   %0 = util.global.load @typed_list : !util.list<i32>
+   util.return %0 : !util.list<i32>
+ }
++// -----
++
++// Tests that a store of a composite buffer constant stays in its initializer.
++// Composite attributes have no type and cannot be a buffer's initial value.
++
++// CHECK: util.global private @composite : !util.buffer
++util.global private @composite : !util.buffer
++// CHECK: util.initializer
++util.initializer {
++  // CHECK: %[[BUFFER:.+]] = util.buffer.constant
++  %buffer = util.buffer.constant : !util.buffer = #util.composite<1xi8, [dense<0> : vector<1xi8>]>
++  // CHECK: util.global.store %[[BUFFER]], @composite : !util.buffer
++  util.global.store %buffer, @composite : !util.buffer
++  util.return
++}
++util.func @use_composite() -> !util.buffer {
++  %0 = util.global.load @composite : !util.buffer
++  util.return %0 : !util.buffer
++}
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Modules/HAL/Inline/IR/HALInlineDialect.cpp b/third_party/iree_bar/compiler/src/iree/compiler/Modules/HAL/Inline/IR/HALInlineDialect.cpp
+index 461a557..f818e76 100644
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Modules/HAL/Inline/IR/HALInlineDialect.cpp
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Modules/HAL/Inline/IR/HALInlineDialect.cpp
+@@ -14,6 +14,7 @@
+ #include "mlir/IR/DialectImplementation.h"
+ #include "mlir/IR/OpImplementation.h"
+ #include "mlir/Parser/Parser.h"
++#include "mlir/Transforms/InliningUtils.h"
+ 
+ namespace mlir::iree_compiler::IREE::HAL::Inline {
+ 
+@@ -41,11 +42,19 @@ public:
+   }
+ };
+ 
++struct HALInlineInlinerInterface : DialectInlinerInterface {
++  using DialectInlinerInterface::DialectInlinerInterface;
++  bool isLegalToInline(Operation *, Region *, bool,
++                       IRMapping &) const final {
++    return true;
++  }
++};
++
+ } // namespace
+ 
+ HALInlineDialect::HALInlineDialect(MLIRContext *context)
+     : Dialect(getDialectNamespace(), context, TypeID::get<HALInlineDialect>()) {
+-  addInterfaces<HALInlineToVMConversionInterface>();
++  addInterfaces<HALInlineInlinerInterface, HALInlineToVMConversionInterface>();
+ 
+ #define GET_OP_LIST
+   addOperations<
+diff --git a/third_party/iree_bar/compiler/src/iree/compiler/Modules/HAL/Loader/IR/HALLoaderDialect.cpp b/third_party/iree_bar/compiler/src/iree/compiler/Modules/HAL/Loader/IR/HALLoaderDialect.cpp
+index e34c1e8..1baeaed 100644
+--- a/third_party/iree_bar/compiler/src/iree/compiler/Modules/HAL/Loader/IR/HALLoaderDialect.cpp
++++ b/third_party/iree_bar/compiler/src/iree/compiler/Modules/HAL/Loader/IR/HALLoaderDialect.cpp
+@@ -14,6 +14,7 @@
+ #include "mlir/IR/DialectImplementation.h"
+ #include "mlir/IR/OpImplementation.h"
+ #include "mlir/Parser/Parser.h"
++#include "mlir/Transforms/InliningUtils.h"
+ 
+ namespace mlir::iree_compiler::IREE::HAL::Loader {
+ 
+@@ -41,11 +42,19 @@ public:
+   }
+ };
+ 
++struct HALLoaderInlinerInterface : DialectInlinerInterface {
++  using DialectInlinerInterface::DialectInlinerInterface;
++  bool isLegalToInline(Operation *, Region *, bool,
++                       IRMapping &) const final {
++    return true;
++  }
++};
++
+ } // namespace
+ 
+ HALLoaderDialect::HALLoaderDialect(MLIRContext *context)
+     : Dialect(getDialectNamespace(), context, TypeID::get<HALLoaderDialect>()) {
+-  addInterfaces<HALLoaderToVMConversionInterface>();
++  addInterfaces<HALLoaderInlinerInterface, HALLoaderToVMConversionInterface>();
+ 
+ #define GET_OP_LIST
+   addOperations<
 diff --git a/third_party/iree_bar/runtime/src/iree/base/allocator.c b/third_party/iree_bar/runtime/src/iree/base/allocator.c
 index 1cecd0d..bf71be1 100644
 --- a/third_party/iree_bar/runtime/src/iree/base/allocator.c
@@ -237,3 +406,19 @@ index 1292703..b4b6ebb 100644
    IREE_TRACE_ZONE_END(z0);
  }
  
+diff --git a/third_party/iree_bar/runtime/src/iree/vm/invocation.c b/third_party/iree_bar/runtime/src/iree/vm/invocation.c
+index ce8f52f..2a65038 100644
+--- a/third_party/iree_bar/runtime/src/iree/vm/invocation.c
++++ b/third_party/iree_bar/runtime/src/iree/vm/invocation.c
+@@ -356,7 +356,10 @@ IREE_API_EXPORT iree_status_t iree_vm_invoke(
+   // Perform the initial invocation step, which if synchronous may fully
+   // complete the invocation before returning. If it yields we'll need to resume
+   // it, possibly after taking care of pending waits.
+-  iree_vm_invoke_state_t state = {0};
++  // The stack storage may stay uninitialized. Clearing its 8 KiB takes a scalar
++  // core about 2,000 instructions.
++  iree_vm_invoke_state_t state;
++  memset(&state, 0, offsetof(iree_vm_invoke_state_t, stack_storage));
+   iree_status_t status = iree_vm_begin_invoke(&state, context, function, flags,
+                                               policy, inputs, host_allocator);
+   while (iree_status_is_deferred(status)) {
